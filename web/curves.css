@@ -1,0 +1,89 @@
+#curves {
+  --curve-main: var(--blue, #12569b);
+  --curve-base: #ad5315;
+  --curve-cursor: #078377;
+  --curve-grid: #e5edf3;
+  color: var(--ink, #162c40);
+  min-width: 0;
+  container-type: inline-size;
+}
+#curves .curve-head, #curves .curve-group, #curves .curve-data,
+#curves .curve-meta, #curves .curve-tools, #curves .curve-legend, #curves .curve-alert {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 12px;
+}
+#curves .curve-head, #curves .curve-meta { justify-content: space-between; }
+#curves h3 { margin: 0; font-size: 15px; }
+#curves .curve-group { gap: 0; }
+#curves .curve-group button, #curves .curve-tools select, #curves .curve-reset {
+  font: inherit;
+  font-size: 12px;
+  border: 1px solid var(--line-strong, #bfcedb);
+  border-radius: 6px;
+  padding: 5px 10px;
+  color: var(--ink, #162c40);
+  background: #fff;
+  min-height: 31px;
+}
+#curves .curve-tools select { padding-right: 3px; min-width: 0; max-width: 100%; }
+#curves .curve-group button:first-child { border-radius: 6px 0 0 6px; }
+#curves .curve-group button:last-child { border-radius: 0 6px 6px 0; margin-left: -1px; }
+#curves .curve-group [aria-pressed="true"] {
+  background: var(--curve-main);
+  border-color: var(--curve-main);
+  color: #fff;
+}
+#curves .curve-tools button:disabled { color: #758694; background: #f6f9fb; border-color: var(--line); }
+#curves .curve-tools :is(button, select):enabled:hover { border-color: var(--curve-main); }
+#curves .curve-meta { margin: 10px 0 1px; color: var(--muted, #52697a); font-size: 12px; }
+#curves .curve-legend { gap: 6px 12px; }
+#curves .curve-legend span { display: inline-flex; align-items: center; gap: 5px; }
+#curves .curve-legend span::before { content: ''; width: 19px; border-top: 2px solid var(--curve-main); }
+#curves .curve-legend .curve-base::before { border-color: var(--curve-base); border-top-style: dashed; }
+#curves .curve-legend .curve-now::before { border-color: var(--curve-cursor); width: 4px; height: 12px; background: var(--curve-cursor); border: none; }
+#curves .curve-peak {
+  padding: 3px 7px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  background: #ebf4fd;
+  color: var(--curve-main);
+  border: 0;
+  border-radius: 5px;
+  text-align: left;
+}
+#curves .curve-peak:hover { text-decoration: underline; }
+#curves .curve-graph { position: relative; height: clamp(172px, 23cqw, 248px); margin-block: 6px; }
+#curves .curve-graph canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#curves .curve-guide { touch-action: pan-y; cursor: crosshair; }
+#curves .curve-data, #curves .curve-help, #curves .curve-message {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted, #52697a);
+  overflow-wrap: anywhere;
+  margin: 5px 0 0;
+}
+#curves .curve-data {
+  padding: 6px 9px;
+  background: #f1f6fa;
+  color: var(--ink, #162c40);
+  border-radius: 5px;
+  font-variant-numeric: tabular-nums;
+  gap: 4px 15px;
+}
+#curves .curve-data strong { color: var(--curve-main); font-weight: 600; }
+#curves .curve-data .curve-base-value { color: var(--curve-base); }
+#curves .curve-message[data-error] { color: var(--danger, #a02634); }
+#curves .curve-message:empty { display: none; }
+@container (max-width: 550px) {
+  #curves .curve-tools { gap: 6px; }
+  #curves .curve-tools select { flex: 1 1 auto; }
+  #curves .curve-graph { height: 192px; }
+  #curves .curve-tools :is(button,select) { padding-inline: 7px; }
+}
+@media (pointer: coarse) {
+  #curves .curve-tools :is(button,select), #curves .curve-peak { min-height: 40px; }
+}

@@ -1,0 +1,171 @@
+{
+  "schema_version": 2,
+  "id": "demo_triple",
+  "name": "三活动段 · 折叠支架",
+  "motion": {
+    "start_frame": 10,
+    "end_frame": 22,
+    "reference_frame": 10
+  },
+  "anchors": [
+    {
+      "id": "triple_0",
+      "name": "主干线 · 机座",
+      "constraint": "clamped",
+      "axis": "+Z",
+      "vertex": 0
+    },
+    {
+      "id": "triple_1",
+      "name": "主干线 · 内臂入口",
+      "constraint": "clamped",
+      "axis": "+Z",
+      "vertex": 32
+    },
+    {
+      "id": "triple_1_guide",
+      "name": "主干线 · 内臂入口 · 导向",
+      "constraint": "guide",
+      "axis": "+Z",
+      "vertex": 36
+    },
+    {
+      "id": "triple_2",
+      "name": "主干线 · 内臂出口",
+      "constraint": "clamped",
+      "axis": "+Z",
+      "vertex": 40
+    },
+    {
+      "id": "triple_3",
+      "name": "主干线 · 外臂入口",
+      "constraint": "clamped",
+      "axis": "+Z",
+      "vertex": 72
+    },
+    {
+      "id": "triple_3_guide",
+      "name": "主干线 · 外臂入口 · 导向",
+      "constraint": "guide",
+      "axis": "+Z",
+      "vertex": 76
+    },
+    {
+      "id": "triple_4",
+      "name": "主干线 · 外臂出口",
+      "constraint": "clamped",
+      "axis": "+Z",
+      "vertex": 80
+    },
+    {
+      "id": "triple_5",
+      "name": "主干线 · 工具头",
+      "constraint": "clamped",
+      "axis": "+Z",
+      "vertex": 112
+    }
+  ],
+  "cables": [
+    {
+      "id": "triple",
+      "name": "主干线",
+      "diameter_mm": 6.0,
+      "young_mpa": 1.5,
+      "density": 1250.0,
+      "poisson": 0.4000000059604645,
+      "spans": [
+        {
+          "id": "triple_0_span",
+          "name": "根部弯",
+          "type": "flexible",
+          "from": "triple_0",
+          "to": "triple_1",
+          "guides": [],
+          "length_mm": 178.3670376043069
+        },
+        {
+          "id": "triple_1_span",
+          "name": "内臂束线",
+          "type": "fixed",
+          "from": "triple_1",
+          "to": "triple_2",
+          "guides": [
+            "triple_1_guide"
+          ]
+        },
+        {
+          "id": "triple_2_span",
+          "name": "中间弯",
+          "type": "flexible",
+          "from": "triple_2",
+          "to": "triple_3",
+          "guides": [],
+          "length_mm": 211.81085980914511
+        },
+        {
+          "id": "triple_3_span",
+          "name": "外臂束线",
+          "type": "fixed",
+          "from": "triple_3",
+          "to": "triple_4",
+          "guides": [
+            "triple_3_guide"
+          ]
+        },
+        {
+          "id": "triple_4_span",
+          "name": "腕部弯",
+          "type": "flexible",
+          "from": "triple_4",
+          "to": "triple_5",
+          "guides": [],
+          "length_mm": 172.79307390332664
+        }
+      ]
+    }
+  ],
+  "fixtures": [
+    {
+      "id": "triple_0_shoe",
+      "name": "主干线 · 机座 · 夹头",
+      "anchor_id": "triple_0",
+      "exclusion_mm": 10.0
+    },
+    {
+      "id": "triple_1_shoe",
+      "name": "主干线 · 内臂入口 · 夹头",
+      "anchor_id": "triple_1",
+      "exclusion_mm": 10.0
+    },
+    {
+      "id": "triple_2_shoe",
+      "name": "主干线 · 内臂出口 · 夹头",
+      "anchor_id": "triple_2",
+      "exclusion_mm": 10.0
+    },
+    {
+      "id": "triple_3_shoe",
+      "name": "主干线 · 外臂入口 · 夹头",
+      "anchor_id": "triple_3",
+      "exclusion_mm": 10.0
+    },
+    {
+      "id": "triple_4_shoe",
+      "name": "主干线 · 外臂出口 · 夹头",
+      "anchor_id": "triple_4",
+      "exclusion_mm": 10.0
+    },
+    {
+      "id": "triple_5_shoe",
+      "name": "主干线 · 工具头 · 夹头",
+      "anchor_id": "triple_5",
+      "exclusion_mm": 10.0
+    }
+  ],
+  "parts": [
+    {
+      "id": "platform",
+      "name": "三活动段 · 折叠支架 · 安装板"
+    }
+  ]
+}

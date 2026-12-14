@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#142638">
+  <title>Chrono 线缆仿真工作台</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/viewer.css">
+  <link rel="stylesheet" href="/curves.css">
+  <link rel="stylesheet" href="/batch.css">
+  <link rel="stylesheet" href="/models.css">
+  <script src="/models.js" defer></script>
+  <script src="/viewer.js" defer></script>
+  <script src="/curves.js" defer></script>
+  <script src="/batch.js" defer></script>
+  <script src="/review.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>Chrono</div>
+      <h1>线缆仿真工作台</h1>
+      <nav aria-label="工作区">
+        <button type="button" data-page="models" aria-pressed="false">模型与夹点</button>
+        <button type="button" data-page="single" aria-pressed="true">仿真分析</button>
+        <button type="button" data-page="batch" aria-pressed="false">批量扫描 <span id="queue-summary"></span></button>
+        <button type="button" id="history-open">历史算例 <span id="run-count"></span></button>
+      </nav>
+      <div id="connection" class="connection" data-state="pending" role="status">正在连接本机求解器</div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <noscript><p class="error">请启用 JavaScript 以提交计算并查看结果。</p></noscript>
+    <section id="models-panel" aria-labelledby="model-title" hidden>
+      <div class="model-toolbar">
+        <label class="run-picker">当前模型<select id="model-picker" aria-label="切换模型"></select></label>
+        <div class="button-row">
+          <button type="button" class="button compact" data-model-action="new">新建模型</button>
+          <button type="button" class="button compact" data-model-action="import">导入模型</button>
+          <button type="button" class="button compact" data-model-action="copy">复制模型</button>
+        </div>
+        <button type="button" class="button primary compact" data-page="single">使用当前设置求解</button>
+      </div>
+      <p class="notification" id="model-status" role="status" hidden></p>
+      <div class="model-layout">
+        <aside class="model-tree panel">
+          <h2 id="model-title">模型树</h2>
+          <p class="hint" id="model-counts"></p>
+          <div id="model-tree" aria-label="模型对象"></div>
+        </aside>
+        <section class="model-scene panel" aria-label="运动输入预览">
+          <div id="model-viewer" class="cv-root" hidden></div>
+          <div class="model-motion"><strong id="model-name"></strong><span id="model-motion"></span></div>
+          <p class="hint">点选夹点或线段编辑属性。预览显示导出的初始走线，修改长度后的变形需重新求解。</p>
+        </section>
+        <aside class="model-inspector panel">
+          <h2>对象属性</h2>
+          <div id="model-property"></div>
+          <label class="field model-mode"><span>求解模式</span><select id="model-mode"></select></label>
+          <p class="hint" id="model-mode-note"></p>
+          <p class="model-draft hint">更改同步到待算参数。原始模型和已有结果保持不变。</p>
+          <button class="button compact" id="model-restore" type="button">恢复模型默认属性</button>
+        </aside>
+      </div>
+    </section>
+    <dialog id="model-dialog" class="history-panel" aria-labelledby="model-dialog-title">
+      <form id="model-import" novalidate>
+        <div class="panel-heading"><h2 id="model-dialog-title">导入模型</h2><button type="button" class="button compact" id="model-close">关闭</button></div>
+        <div id="model-create-help" hidden>
+          <p>在 Blender 中新建走线，标记各条线缆、夹点和结构，导出运动与网格后在此导入。</p>
+          <div class="button-row">
+            <a class="button compact accent" href="/assets/chrono_blender.py" download>下载 Blender 插件</a>
+            <a class="button compact secondary" href="/assets/GPL-3.0-or-later.txt" download>插件许可 · GPL-3.0-or-later</a>
+          </div>
+        </div>
+        <label class="field"><span>模型名称</span><input id="model-import-name" type="text" autocomplete="off" placeholder="如 走线方案 2" required></label>
+        <div id="model-import-source">
+          <label class="field"><span>导出目录</span><input id="model-import-path" type="text" autocomplete="off" spellcheck="false" placeholder="填写模型包所在目录的完整路径"></label>
+          <button type="button" class="button compact" id="model-browse">选择目录</button>
+        </div>
+        <p class="hint" id="model-import-hint"></p>
+        <p class="notification" id="model-import-status" role="status" hidden></p>
+        <button type="submit" class="button primary" id="model-import-submit">导入并切换</button>
+      </form>
+    </dialog>
+    <div class="workspace">
+      <section class="panel configuration" id="settings-panel" aria-labelledby="settings-title">
+        <div class="panel-heading">
+          <h2 id="settings-title">待算参数</h2>
+          <div class="presets" aria-label="参数预设">
+            <button class="button secondary compact" type="button" id="undo-preset" hidden>撤销载入</button>
+            <button class="button secondary compact" type="button" id="restore-example" title="重新载入默认示例和默认求解设置" disabled>恢复示例</button>
+          </div>
+        </div>
+
+        <form id="run-form" novalidate>
+          <div class="form-scroll">
+          <details id="draft-info" hidden><summary id="draft-label"></summary><div id="draft-diff"></div></details>
+          <div class="draft-model">
+            <label class="field"><span>待算模型</span><select id="draft-model-picker" aria-label="待算模型"></select></label>
+            <button class="button compact accent" type="button" data-page="models">编辑夹点与线缆</button>
+          </div>
+          <label class="field"><span>求解模式</span><select name="mode"><option value="independent">分段独立求解</option><option value="coupled">联合求解 · 线间接触</option></select></label>
+          <p id="mode-hint" class="hint"></p>
+          <fieldset class="field-group">
+            <legend>活动段自由长度</legend>
+            <p class="hint" id="length-help">沿线缆量取两夹口之间、未受力时的长度。</p>
+            <div class="field-grid length-grid" id="length-fields"></div>
+          </fieldset>
+
+          <p id="material-caption" class="hint"></p>
+          <label class="field material-key"><span>弹性模量 E <span class="unit-text">MPa</span></span><input name="young_mpa" type="number" min="0" step="any" value="0.8" data-positive required></label>
+          <div id="additional-materials"></div>
+          <fieldset class="field-group model-group">
+            <legend>模型和运动</legend>
+            <p id="sampling-hint" class="hint sampling-hint">正在读取模型运动…</p>
+            <details class="disclosure" id="model-details">
+              <summary>输入目录与预检查</summary>
+              <label class="field">
+                <span>模型输入目录</span>
+                <input name="input_dir" type="text" placeholder="填写导出目录的完整路径" autocomplete="off" spellcheck="false" aria-describedby="input-hint" required>
+              </label>
+              <p id="input-hint" class="hint">选择含 model.json 和三份 NPZ 文件的目录，或填写路径后点「检查模型」。</p>
+              <div class="button-row model-buttons">
+                <button type="button" id="choose-model" class="button secondary compact">选择目录</button>
+                <button type="button" id="check-model" class="button secondary compact">检查模型</button>
+              </div>
+              <p id="model-note" class="notification" role="status" hidden></p>
+            </details>
+          </fieldset>
+
+          <fieldset class="field-group solve-group">
+            <legend>分析设置</legend>
+            <div class="checklist">
+              <label class="check">
+                <input name="contact" type="checkbox" checked aria-describedby="contact-hint">
+                <span>求解时计算结构接触</span>
+              </label>
+              <p id="contact-hint" class="hint check-hint">活动段节点可与随动刚体网格接触。</p>
+              <label class="check">
+                <input name="clearance" type="checkbox" checked aria-describedby="clearance-hint">
+                <span>求解后检查结构净空</span>
+              </label>
+              <p id="clearance-hint" class="hint check-hint">用后台 Blender 逐帧检查间隙和干涉。</p>
+            </div>
+            <details class="disclosure settings-details" id="loads-details">
+              <summary>载荷与接触</summary>
+              <div class="advanced-group">
+                <label class="check">
+                  <input name="gravity" type="checkbox" aria-describedby="gravity-hint" aria-controls="gravity-fields">
+                  <span>施加恒定重力</span>
+                </label>
+                <p id="gravity-hint" class="hint">地面试验可按安装姿态设置重力。仿真从初始形状起步，重力在积分开始后作用。</p>
+                <fieldset id="gravity-fields" class="dependent-fields" hidden disabled>
+                  <legend class="hint">Blender 世界坐标的加速度分量（m/s²）</legend>
+                  <div class="field-grid vector-grid">
+                    <label class="field"><span>重力 X</span><input name="gravity_x_m_s2" type="number" step="any" value="0" required></label>
+                    <label class="field"><span>重力 Y</span><input name="gravity_y_m_s2" type="number" step="any" value="0" required></label>
+                    <label class="field"><span>重力 Z</span><input name="gravity_z_m_s2" type="number" step="any" value="-9.80665" required></label>
+                  </div>
+                </fieldset>
+              </div>
+              <fieldset id="contact-fields" class="advanced-group contact-fields">
+                <legend>结构接触参数</legend>
+                <p class="hint material-hint">Chrono 用梁节点上的接触球计算与刚体三角网格的接触。夹口和线缆间距可在净空报告中查看。</p>
+                <div class="field-grid">
+                  <label class="field"><span>法向刚度 <span class="unit-text">N/m</span></span><input name="contact_kn" type="number" min="0" step="any" value="300" data-positive required></label>
+                  <label class="field"><span>法向阻尼 <span class="unit-text">s⁻¹</span></span><input name="contact_gn" type="number" min="0" step="any" value="0.025" required></label>
+                  <label class="field"><span>滑动摩擦系数 μ</span><input name="contact_mu" type="number" min="0" step="any" value="0" aria-describedby="friction-hint" required></label>
+                </div>
+                <fieldset id="friction-fields" class="dependent-fields" disabled>
+                  <legend id="friction-hint" class="hint">μ 大于 0 时启用切向接触参数。</legend>
+                  <div class="field-grid">
+                    <label class="field"><span>切向刚度 <span class="unit-text">N/m</span></span><input name="contact_kt" type="number" min="0" step="any" value="300" required></label>
+                    <label class="field"><span>切向阻尼 <span class="unit-text">s⁻¹</span></span><input name="contact_gt" type="number" min="0" step="any" value="0" required></label>
+                  </div>
+                </fieldset>
+              </fieldset>
+            </details>
+            <details class="disclosure" id="advanced-details">
+              <summary>高级参数</summary>
+              <div class="advanced-group">
+                <h3>工况与求解</h3>
+                <div class="field-grid">
+                  <label class="field"><span>每段梁单元数</span><input name="elements" type="number" min="4" step="1" value="72" required></label>
+                  <label class="field"><span>运行循环数</span><input name="cycles" type="number" min="1" step="1" value="1" required></label>
+                  <label class="field"><span>截止源帧</span><input name="until" type="number" step="any" required></label>
+                  <label class="field"><span>每子步积分细分</span><input name="refinements" type="number" min="1" step="1" value="2" required></label>
+                  <label class="field"><span>线性求解器</span><select name="solver"><option value="LU">稀疏 LU</option><option value="QR">稀疏 QR</option></select></label>
+                  <label class="field"><span>每步最大迭代数</span><input name="max_iters" type="number" min="1" step="1" value="32" required></label>
+                  <label class="field"><span>回放每单元细分</span><input name="replay_divisions" type="number" min="1" step="1" value="4" required></label>
+                </div>
+              </div>
+              <div class="advanced-group">
+                <h3>线缆等效参数</h3>
+                <p class="hint material-hint" id="material-help">初始弯形取自各段走线。</p>
+                <div class="field-grid">
+                  <label class="field"><span>外径 <span class="unit-text">mm</span></span><input name="diameter_mm" type="number" min="0" step="any" value="8" data-positive required></label>
+                  <label class="field"><span>泊松比</span><input name="poisson" type="number" min="0" max="0.5" step="any" value="0.4" aria-describedby="poisson-hint" required></label>
+                  <label class="field"><span>密度 <span class="unit-text">kg/m³</span></span><input name="density" type="number" min="0" step="any" value="1500" data-positive required></label>
+                  <label class="field"><span>瑞利质量阻尼 α <span class="unit-text">s⁻¹</span></span><input name="rayleigh_alpha" type="number" min="0" step="any" value="0.12" required></label>
+                  <label class="field"><span>瑞利刚度阻尼 β <span class="unit-text">s</span></span><input name="rayleigh_beta" type="number" min="0" step="any" value="0.003" required></label>
+                </div>
+                <p id="poisson-hint" class="sr-only">泊松比可以为 0，必须小于 0.5。</p>
+              </div>
+            </details>
+            <details class="disclosure settings-details" id="outputs-details">
+              <summary>输出与后处理</summary>
+              <div class="advanced-group">
+                <label class="check">
+                  <input name="output_nodes" type="checkbox" aria-describedby="nodes-help" aria-controls="node-output-fields">
+                  <span>节点位置与速度 CSV</span>
+                </label>
+                <p id="nodes-help" class="hint">记录每个梁节点在世界坐标中的位置（m）和速度（m/s）。</p>
+                <fieldset id="node-output-fields" class="dependent-fields" hidden disabled>
+                  <div class="field-grid">
+                    <label class="field"><span>节点输出间隔 <span class="unit-text">积分步</span></span><input name="node_output_every" type="number" min="1" step="1" value="4" aria-describedby="node-output-hint" required></label>
+                  </div>
+                  <p id="node-output-hint" class="hint"></p>
+                </fieldset>
+              </div>
+              <div class="advanced-group">
+                <label class="check">
+                  <input name="output_sections" type="checkbox" aria-describedby="sections-help" aria-controls="section-output-fields">
+                  <span>截面力、力矩与应变 CSV</span>
+                </label>
+                <p id="sections-help" class="hint">用 <code>EvaluateSectionForceTorque</code> 记录局部力（N）和力矩（N·m）。局部 +X 从单元起点指向终点。轴向弹性应变按 <code>Fx/EA</code> 计算，扭转率和弯曲曲率由对应力矩和刚度换算。</p>
+                <fieldset id="section-output-fields" class="dependent-fields" hidden disabled>
+                  <div class="field-grid">
+                    <label class="field"><span>截面输出间隔 <span class="unit-text">积分步</span></span><input name="section_output_every" type="number" min="1" step="1" value="4" aria-describedby="section-output-hint" required></label>
+                    <label class="field"><span>单元内截面位置 η</span><input name="section_eta" type="text" value="-1,0,1" autocomplete="off" spellcheck="false" aria-describedby="eta-hint" required></label>
+                  </div>
+                  <p id="section-output-hint" class="hint"></p>
+                  <p id="eta-hint" class="hint">用逗号分隔位置。−1 为单元起点，0 为中点，+1 为终点。</p>
+                </fieldset>
+              </div>
+              <div class="advanced-group">
+                <label class="check">
+                  <input name="output_mesh" type="checkbox" aria-describedby="mesh-help" aria-controls="mesh-output-fields">
+                  <span>ParaView 线梁网格（PVD + VTU）</span>
+                </label>
+                <p id="mesh-help" class="hint">导出各活动段的变形线梁网格及单元结果。用 ParaView 打开 <code>mesh.pvd</code> 查看时间序列。</p>
+                <fieldset id="mesh-output-fields" class="dependent-fields" hidden disabled>
+                  <div class="field-grid">
+                    <label class="field"><span>网格输出间隔 <span class="unit-text">回放帧</span></span><input name="mesh_frame_every" type="number" min="1" step="1" value="1" aria-describedby="mesh-output-hint" required></label>
+                  </div>
+                  <p id="mesh-output-hint" class="hint"></p>
+                </fieldset>
+              </div>
+            </details>
+          </fieldset>
+
+          <label class="field title-field"><span>算例名称 <span class="optional">选填</span></span><input name="name" type="text" placeholder="默认按线长命名" autocomplete="off"></label>
+          </div>
+          <div class="form-footer">
+          <div class="submit-area" id="single-actions">
+            <button id="start-run" class="button primary" type="submit" disabled><span aria-hidden="true">▶</span><span id="start-run-label">运行求解</span></button>
+            <button id="trial-run" class="button secondary" type="submit" formnovalidate disabled>试算</button>
+          </div>
+          <p id="batch-note" class="hint" hidden>批量扫描沿用这里的设置。请在「批量参数扫描」中确认组合并加入队列。</p>
+          <p id="form-error" class="notification error" role="alert" hidden></p>
+          <p id="form-note" class="hint form-note" role="status" hidden></p>
+          <p id="active-run-note" class="hint form-note" hidden><a id="show-active-run" href="#results-title">查看当前算例</a><span id="active-run-hint"></span></p>
+          <p id="update-note" class="hint form-note" role="status" hidden>请在旧启动窗口按 Ctrl+C，再双击 start.cmd 加载新版本。</p>
+          </div>
+        </form>
+      </section>
+
+      <div class="work-area">
+        <div class="selection-bar">
+          <button class="button compact" id="toggle-settings" type="button" aria-controls="settings-panel" aria-expanded="true">收起参数</button>
+          <label class="run-picker">查看<select id="run-picker" aria-label="查看算例"></select></label>
+          <label class="run-picker">基准<select id="base-picker" aria-label="对比基准"></select></label>
+          <button id="swap-runs" type="button" class="button compact" hidden>互换</button>
+          <a class="button compact" id="report-link" target="_blank" rel="noopener" hidden>分析报告 ↗</a>
+        </div>
+        <div id="batch-panel" hidden></div>
+        <div id="single-panel">
+        <div class="analysis-layout">
+        <section class="scene panel" aria-label="三维视图与时间轴">
+          <div id="viewer-placeholder">
+            <p id="scene-notice" role="status">正在连接本机求解器</p>
+            <button id="preview-model" type="button" data-page="models" class="button compact" hidden>查看待算模型</button>
+            <button id="retry-analysis" type="button" class="button compact" hidden>重试读取</button>
+          </div>
+          <div id="viewer" class="cv-root" hidden></div>
+          <div class="timeline" id="timeline" hidden>
+            <div class="time-heading">
+              <div class="button-row time-buttons">
+                <button id="prev-frame" class="button compact" type="button" aria-label="上一帧">◀</button>
+                <button id="play-motion" class="button accent compact" type="button">播放</button>
+                <button id="next-frame" class="button compact" type="button" aria-label="下一帧">▶</button>
+                <select id="play-speed" aria-label="回放倍速"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+              </div>
+              <div class="time-entry"><select id="goto-cycle" aria-label="扫描轮次"></select><label>F <input id="goto-frame" type="number" min="1" step="1" aria-label="跳转到源帧"></label><span id="time-label"></span></div>
+            </div>
+            <div class="time-axis"><div id="interval-track" aria-hidden="true"></div><input type="range" id="seek" aria-label="仿真时间轴" min="0" max="0" value="0" step="1"></div>
+            <div class="time-foot"><span id="timeline-caption"></span><span id="time-count"></span></div>
+            <div class="frame-metrics" id="frame-metrics" hidden><b id="frame-segment"></b><span>最小弯曲半径 <strong id="frame-radius"></strong></span><span>轴力范围 <strong id="frame-force"></strong></span></div>
+            <div id="point-note" hidden><span role="status"></span><button type="button" class="jump-link" id="point-replay">原生复核 ↗</button></div>
+          </div>
+        </section>
+
+      <aside class="monitor" aria-label="算例和结果">
+        <section class="panel result-panel" aria-labelledby="results-title">
+          <div class="panel-heading"><h2 id="results-title" tabindex="-1">计算结果</h2><span id="run-status" class="status" data-status="idle">等待计算</span></div>
+          <div id="empty-result" class="empty-result">
+            <div class="empty-glyph" aria-hidden="true"><i></i><i></i><i></i></div>
+            <p>设置活动段长度，运行一次求解或试算。</p>
+          </div>
+
+          <div id="run-detail" hidden>
+            <div class="run-heading">
+              <h3 id="run-title"></h3>
+              <button id="edit-run" class="button secondary compact" type="button">载入参数</button>
+            </div>
+            <p id="run-meta" class="hint run-meta"></p>
+            <div id="progress-section" class="progress-section">
+              <div class="progress-label"><span id="progress-stage" role="status"></span><span id="progress-text"></span></div>
+              <progress id="run-progress" max="1" value="0" aria-labelledby="progress-stage"></progress>
+            </div>
+            <p id="run-message" class="notification" hidden></p>
+
+            <section id="metrics-section" class="metrics" aria-labelledby="metrics-title" hidden>
+              <div class="panel-heading"><h4 id="metrics-title">线缆指标</h4><div class="span-switch" role="group" aria-label="结果线段"></div></div>
+              <details class="disclosure" id="compare-params" hidden><summary></summary><div></div></details>
+              <div class="metric-scroll"><table>
+                <thead id="metric-head"></thead>
+                <tbody id="metric-rows"></tbody>
+              </table></div>
+              <p id="metrics-hint" class="hint"></p>
+            </section>
+            <section id="pair-section" hidden><h4>线间与固定段净空</h4><div id="pair-list"></div><p class="hint">按最小净空排序。点选可定位到对应轮次和帧。</p></section>
+
+            <section id="clearance-panel" hidden>
+              <div class="panel-heading"><h4 id="clearance-title"></h4><span id="clearance-gap"></span></div>
+              <p id="clearance-detail"></p>
+              <div class="event-nav" id="event-nav">
+                <button class="button compact" type="button" id="prev-event" aria-label="上一个干涉区间">‹</button>
+                <select id="events" aria-label="干涉区间"></select>
+                <button class="button compact" type="button" id="next-event" aria-label="下一个干涉区间">›</button>
+              </div>
+              <button id="worst-gap" type="button" class="jump-link">定位最小净空</button>
+            </section>
+
+            <section id="replay-section" class="replay" aria-labelledby="replay-title" hidden>
+              <div class="panel-heading"><h4 id="replay-title">Chrono 原生回放</h4><label class="check"><input type="checkbox" id="replay-here" checked>从当前帧打开</label></div>
+              <div class="button-row">
+                <button class="button accent compact" type="button" data-replay="fx">轴力</button>
+                <button class="button secondary compact" type="button" data-replay="mz">弯矩</button>
+                <button class="button secondary compact" type="button" data-replay="span">按分段着色</button>
+              </div>
+              <details id="replay-scale" class="disclosure">
+                <summary>网页及原生回放色标</summary>
+                <p id="replay-scale-hint" class="hint">留空自动设定。超过上限的值用端点色显示。</p>
+                <label class="check"><input type="checkbox" id="lock-scale">切换算例时保留手动范围</label>
+                <div class="field-grid">
+                  <label class="field"><span>轴力上限 ± <span class="unit-text">N</span></span><input id="replay-fx-limit" type="number" step="any" placeholder="自动" aria-describedby="replay-scale-hint"></label>
+                  <label class="field"><span>弯矩上限 ± <span class="unit-text">N·m</span></span><input id="replay-mz-limit" type="number" step="any" placeholder="自动" aria-describedby="replay-scale-hint"></label>
+                </div>
+              </details>
+            </section>
+
+            <section id="exports-section" class="exports" aria-labelledby="exports-title" hidden>
+              <h4 id="exports-title">导出文件</h4>
+              <ul class="export-files">
+                <li id="export-nodes"><b>节点 CSV</b><span></span></li>
+                <li id="export-sections"><b>截面 CSV</b><span></span></li>
+                <li id="export-mesh"><b>ParaView 网格</b><span></span></li>
+              </ul>
+              <p class="hint">点击「打开结果文件夹」查看文件。</p>
+            </section>
+
+            <div class="button-row run-actions">
+              <button id="open-folder" class="button secondary compact" type="button" hidden>打开结果文件夹</button>
+              <button id="cancel-run" class="button danger compact" type="button" hidden>取消计算</button>
+              <button id="retry-run" class="button accent compact" type="button" hidden>重新提交</button>
+            </div>
+            <p id="action-message" class="notification" role="status" hidden></p>
+
+            <details id="log-details" class="disclosure log-details">
+              <summary>运行日志</summary>
+              <pre id="run-logs" tabindex="0" aria-label="运行日志"></pre>
+            </details>
+          </div>
+        </section>
+
+      </aside>
+        <section class="panel" id="curves" aria-label="结果曲线" hidden></section>
+        </div>
+        </div>
+      </div>
+    </div>
+    <dialog class="history-panel" id="history-dialog" aria-labelledby="history-title">
+          <div class="panel-heading"><h2 id="history-title" tabindex="-1">历史算例</h2><button type="button" class="button compact" id="history-close">关闭</button></div>
+          <div class="history-filters">
+            <label class="run-picker">模型<select id="history-model" aria-label="按模型筛选历史算例"><option value="">全部模型</option></select></label>
+            <input type="search" id="history-filter" placeholder="按名称、线长、模量、工况或状态筛选" aria-label="筛选历史算例">
+          </div>
+          <p id="empty-history" class="hint empty-history">完成或提交的算例会显示在这里。</p>
+          <ul id="run-list" class="run-list" aria-label="历史算例"></ul>
+          <div role="status"><p id="history-message" class="notification" hidden></p></div>
+    </dialog>
+  </main>
+</body>
+</html>

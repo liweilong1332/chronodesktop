@@ -1,0 +1,42 @@
+# 根目录只收录工作台源码、文档、许可证和教学示例。
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/LICENSE
+!/LICENSES/
+!/ASSETS_LICENSE.md
+!/THIRD_PARTY_NOTICES.md
+!/start.cmd
+!/docs/
+!/web/
+!/scripts/
+!/examples/
+
+# 运行环境、用户模型与结果留在本机。
+/scripts/python312/
+/scripts/sitepackages/
+/chrono_install_win64/
+/data/
+/inputs/
+__pycache__/
+*.py[cod]
+*.blend
+*.blend[0-9]*
+*.npz
+*.csv
+*.vtu
+*.pvd
+*.log
+
+# 仅公开四个生成式示例的模型清单与输入网格、运动。
+/examples/*
+!/examples/single/
+!/examples/triple/
+!/examples/twin/
+!/examples/slider/
+/examples/*/*
+!/examples/*/model.json
+!/examples/*/kinematics.npz
+!/examples/*/rigid_meshes.npz
+!/examples/*/fixture_meshes.npz

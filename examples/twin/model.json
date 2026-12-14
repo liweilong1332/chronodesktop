@@ -1,0 +1,121 @@
+{
+  "schema_version": 2,
+  "id": "demo_twin",
+  "name": "双线缆 · 并行走线",
+  "motion": {
+    "start_frame": 10,
+    "end_frame": 22,
+    "reference_frame": 10
+  },
+  "anchors": [
+    {
+      "id": "power_0",
+      "name": "供电线 · 源端",
+      "constraint": "clamped",
+      "axis": "+Z",
+      "vertex": 0
+    },
+    {
+      "id": "power_guide",
+      "name": "供电线 · 浮动导向",
+      "constraint": "sliding",
+      "axis": "+Z",
+      "vertex": 16
+    },
+    {
+      "id": "power_1",
+      "name": "供电线 · 随动端",
+      "constraint": "clamped",
+      "axis": "+Z",
+      "vertex": 32
+    },
+    {
+      "id": "signal_0",
+      "name": "信号线 · 源端",
+      "constraint": "clamped",
+      "axis": "+Z",
+      "vertex": 33
+    },
+    {
+      "id": "signal_1",
+      "name": "信号线 · 随动端",
+      "constraint": "pinned",
+      "axis": "+Z",
+      "vertex": 65
+    }
+  ],
+  "cables": [
+    {
+      "id": "power",
+      "name": "供电线",
+      "diameter_mm": 6.0,
+      "young_mpa": 1.5,
+      "density": 1250.0,
+      "poisson": 0.4000000059604645,
+      "spans": [
+        {
+          "id": "power_0_span",
+          "name": "供电线弯",
+          "type": "flexible",
+          "from": "power_0",
+          "to": "power_1",
+          "guides": [
+            "power_guide"
+          ],
+          "length_mm": 278.69850293553395
+        }
+      ]
+    },
+    {
+      "id": "signal",
+      "name": "信号线",
+      "diameter_mm": 4.5,
+      "young_mpa": 2.0,
+      "density": 1250.0,
+      "poisson": 0.4000000059604645,
+      "spans": [
+        {
+          "id": "signal_0_span",
+          "name": "信号线弯",
+          "type": "flexible",
+          "from": "signal_0",
+          "to": "signal_1",
+          "guides": [],
+          "length_mm": 268.866300176636
+        }
+      ]
+    }
+  ],
+  "fixtures": [
+    {
+      "id": "power_0_shoe",
+      "name": "供电线 · 源端 · 夹头",
+      "anchor_id": "power_0",
+      "exclusion_mm": 10.0
+    },
+    {
+      "id": "power_1_shoe",
+      "name": "供电线 · 随动端 · 夹头",
+      "anchor_id": "power_1",
+      "exclusion_mm": 10.0
+    },
+    {
+      "id": "signal_0_shoe",
+      "name": "信号线 · 源端 · 夹头",
+      "anchor_id": "signal_0",
+      "exclusion_mm": 10.0
+    },
+    {
+      "id": "signal_1_shoe",
+      "name": "信号线 · 随动端 · 夹头",
+      "anchor_id": "signal_1",
+      "exclusion_mm": 10.0
+    }
+  ],
+  "parts": [
+    {
+      "id": "platform",
+      "name": "双线缆 · 并行走线 · 安装板"
+    }
+  ]
+}

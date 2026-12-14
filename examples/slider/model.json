@@ -1,0 +1,76 @@
+{
+  "schema_version": 2,
+  "id": "demo_slider",
+  "name": "滑动导向 · 自由端",
+  "motion": {
+    "start_frame": 10,
+    "end_frame": 22,
+    "reference_frame": 10
+  },
+  "anchors": [
+    {
+      "id": "slider_0",
+      "name": "柔性连接线 · 旋转夹头",
+      "constraint": "clamped",
+      "axis": "+Z",
+      "vertex": 0
+    },
+    {
+      "id": "slider_guide",
+      "name": "柔性连接线 · 浮动导向",
+      "constraint": "sliding",
+      "axis": "+Z",
+      "vertex": 16
+    },
+    {
+      "id": "slider_1",
+      "name": "柔性连接线 · 自由端",
+      "constraint": "free",
+      "axis": "+Z",
+      "vertex": 32
+    }
+  ],
+  "cables": [
+    {
+      "id": "slider",
+      "name": "柔性连接线",
+      "diameter_mm": 6.0,
+      "young_mpa": 1.5,
+      "density": 1250.0,
+      "poisson": 0.4000000059604645,
+      "spans": [
+        {
+          "id": "slider_0_span",
+          "name": "柔性连接线弯",
+          "type": "flexible",
+          "from": "slider_0",
+          "to": "slider_1",
+          "guides": [
+            "slider_guide"
+          ],
+          "length_mm": 278.69850293553395
+        }
+      ]
+    }
+  ],
+  "fixtures": [
+    {
+      "id": "slider_0_shoe",
+      "name": "柔性连接线 · 旋转夹头 · 夹头",
+      "anchor_id": "slider_0",
+      "exclusion_mm": 10.0
+    },
+    {
+      "id": "sliding_holder",
+      "name": "滑动导向座",
+      "anchor_id": "slider_guide",
+      "exclusion_mm": 10.0
+    }
+  ],
+  "parts": [
+    {
+      "id": "platform",
+      "name": "滑动导向 · 自由端 · 安装板"
+    }
+  ]
+}

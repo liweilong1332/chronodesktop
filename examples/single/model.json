@@ -1,0 +1,67 @@
+{
+  "schema_version": 2,
+  "id": "demo_single",
+  "name": "单段 · 摆动夹头",
+  "motion": {
+    "start_frame": 10,
+    "end_frame": 22,
+    "reference_frame": 10
+  },
+  "anchors": [
+    {
+      "id": "single_0",
+      "name": "柔性连接线 · 源端",
+      "constraint": "clamped",
+      "axis": "+Z",
+      "vertex": 0
+    },
+    {
+      "id": "single_1",
+      "name": "柔性连接线 · 随动端",
+      "constraint": "clamped",
+      "axis": "+Z",
+      "vertex": 32
+    }
+  ],
+  "cables": [
+    {
+      "id": "single",
+      "name": "柔性连接线",
+      "diameter_mm": 6.0,
+      "young_mpa": 1.5,
+      "density": 1250.0,
+      "poisson": 0.4000000059604645,
+      "spans": [
+        {
+          "id": "single_0_span",
+          "name": "柔性连接线弯",
+          "type": "flexible",
+          "from": "single_0",
+          "to": "single_1",
+          "guides": [],
+          "length_mm": 278.69850293553395
+        }
+      ]
+    }
+  ],
+  "fixtures": [
+    {
+      "id": "single_0_shoe",
+      "name": "柔性连接线 · 源端 · 夹头",
+      "anchor_id": "single_0",
+      "exclusion_mm": 10.0
+    },
+    {
+      "id": "single_1_shoe",
+      "name": "柔性连接线 · 随动端 · 夹头",
+      "anchor_id": "single_1",
+      "exclusion_mm": 10.0
+    }
+  ],
+  "parts": [
+    {
+      "id": "platform",
+      "name": "单段 · 摆动夹头 · 安装板"
+    }
+  ]
+}
