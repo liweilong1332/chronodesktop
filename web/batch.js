@@ -7,11 +7,16 @@ window.ChronoBatch = (() => {
     key: `length-${index}`, name: ChronoModels.spanName(model, span.id), unit: "mm", span: span.id,
     example: [1, 1.05, 1.1].map(scale => Number((span.length_mm * scale).toFixed(3))).join(", "),
   }));
+  const clearanceMetrics = (kind, label, interference) => [
+    { key: `min_${kind}_gap_mm`, label: `${label}最小净空`, unit: "mm", digits: 2, min: true, clearance: "gap", warning: `${kind}_warning_frames` },
+    { key: interference, label: `${label}干涉帧数`, unit: "帧", digits: 0, clearance: "interference" },
+    { key: `${kind}_warning_frames`, label: `${label}间隙不足帧数`, unit: "帧", digits: 0, clearance: "warning" },
+  ];
   const metrics = [
     { key: "min_radius_mm", label: "最小弯曲半径", unit: "mm", digits: 2, min: true },
     { key: "max_tension_n", label: "最大拉力", unit: "N", digits: 4 },
-    { key: "min_structure_gap_mm", label: "最小净空", unit: "mm", digits: 2, min: true, clearance: true },
-    { key: "interference_frames", label: "干涉帧数", unit: "帧", digits: 0, clearance: true },
+    ...clearanceMetrics("structure", "结构", "interference_frames"),
+    ...clearanceMetrics("fixture", "夹具", "fixture_interference_frames"),
   ];
   const states = { queued: "排队中", running: "计算中", complete: "已完成", failed: "失败", cancelling: "取消中", cancelled: "已取消" };
   const dateFormat = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
@@ -80,9 +85,18 @@ window.ChronoBatch = (() => {
           <div class="scan-bar scan-tools">
             <div class="scan-actions">
               <select id="batch-span" aria-label="矩阵线段"></select>
+              <select id="batch-risk" aria-label="按求解和净空问题筛选">
+                <option value="">全部组合</option>
+                <option value="quality">整组有风险提示</option>
+                <option value="sensitive">整组步长敏感</option>
+                <option value="interference_frames">有结构干涉</option>
+                <option value="fixture_interference_frames">有夹具干涉</option>
+                <option value="structure_warning_frames">结构间隙不足</option>
+                <option value="fixture_warning_frames">夹具间隙不足</option>
+              </select>
               <select id="batch-order" aria-label="结果排序">
-                <option value="index">按组合序号</option><option value="interference_frames">干涉帧数由少到多</option><option value="min_structure_gap_mm">净空由大到小</option>
-                <option value="min_radius_mm">弯曲半径由大到小</option><option value="max_tension_n">最大拉力由小到大</option>
+                <option value="index">按组合序号</option>
+                ${metrics.map(metric => `<option value="${metric.key}">${metric.label}${metric.min ? "由大到小" : "由小到大"}</option>`).join("")}
               </select>
             </div>
             <button type="button" id="batch-export" class="button secondary compact">导出表格 CSV</button>
@@ -91,10 +105,11 @@ window.ChronoBatch = (() => {
             <summary>按工程指标筛选<span id="batch-filter-count"></span></summary>
             <div class="scan-limits">
               ${metrics.map(metric => `<label>${metric.label} ${metric.min ? "≥" : "≤"} <small>${metric.unit}</small>
-                <input type="number" step="${metric.digits ? "any" : "1"}" ${metric.key === "min_structure_gap_mm" ? "" : 'min="0"'} id="batch-${metric.key}" placeholder="不限"></label>`).join("")}
+                <input type="number" step="${metric.digits ? "any" : "1"}" ${metric.clearance === "gap" ? "" : 'min="0"'} id="batch-${metric.key}" placeholder="不限"></label>`).join("")}
               <button type="button" class="button secondary compact" id="batch-clear">清空筛选</button>
             </div>
           </details>
+          <p id="batch-settings" class="hint"></p>
           <p id="batch-definition" class="hint"></p>
           <div class="scan-table-wrap">
             <table aria-label="参数组合与计算结果">
@@ -128,6 +143,7 @@ window.ChronoBatch = (() => {
       renderResults();
     });
     byId("span").addEventListener("change", renderResults);
+    byId("risk").addEventListener("change", renderResults);
     byId("order").addEventListener("change", renderResults);
     byId("filters").addEventListener("input", renderResults);
     byId("clear").addEventListener("click", () => { clearLimits(); renderResults(); });
@@ -220,7 +236,10 @@ window.ChronoBatch = (() => {
     const context = [model.name, formField("mode").selectedOptions[0].text,
       `截至 F${formField("until")?.value || "—"}`, `${formField("cycles")?.value || "—"} 轮`,
       formField("contact")?.checked ? "启用结构接触" : "无结构接触",
-      formField("clearance")?.checked ? "检查净空" : "不检查净空"];
+      formField("fixture_contact")?.checked ? "启用夹具接触" : "无夹具接触",
+      formField("clearance")?.checked ? `检查净空，安全间隙 ${formField("safety_gap_mm")?.value || "—"} mm` : "不检查净空"];
+    if (formField("verify_steps")?.checked) context.push(`每组最多加密 ${formField("max_doublings").value} 次`);
+    if (formField("auto_mesh")?.checked && !formField("auto_mesh").disabled) context.push("按线径加密网格");
     byId("context").textContent = `其余参数沿用算例设置。${context.join(" · ")}`;
     byId("help").textContent = `列表用逗号分隔。按正步长取值至截止值以内。每批最多 ${max} 组。扫描 E 时覆盖所有线缆的弹性模量。`;
     return error ? null : { data, total };
@@ -245,7 +264,8 @@ window.ChronoBatch = (() => {
     }
     const { data, total } = settings;
     const details = params.output_sections || params.output_nodes || params.output_mesh;
-    const warning = details ? "\n已启用详细文件导出，可能占用较多磁盘空间。" : "";
+    const warning = (details ? "\n已启用详细文件导出，可能占用较多磁盘空间。" : "") +
+      (params.verify_steps ? `\n含自动复算最多 ${total * (params.max_doublings + 1)} 档，每档保留结果。` : "");
     if (total > 1 && !window.confirm(`将 ${total} 个组合加入求解队列？每个组合都会单独保存输入和结果。${warning}`)) return;
     operate("/api/batches", { params, ...data }, result => {
       waitingForId = result.batch_id;
@@ -323,6 +343,7 @@ window.ChronoBatch = (() => {
   }
 
   function clearLimits() {
+    byId("risk").value = "";
     for (const metric of metrics) byId(metric.key).value = "";
   }
 
@@ -352,7 +373,7 @@ window.ChronoBatch = (() => {
       byId("span").replaceChildren(new Option("全部活动段最不利值", ""),
         ...ChronoModels.flexible(model).map(span => new Option(ChronoModels.spanName(model, span.id), span.id)));
       byId("span").value = selected;
-      const headings = [{ name:"序号" }, ...resultAxes, ...metrics, { name:"状态" }, { name:"操作" }];
+      const headings = [{ name:"序号" }, ...resultAxes, ...metrics, { name:"整组校验" }, { name:"状态" }, { name:"操作" }];
       byId("head").replaceChildren(...headings.map(item => {
         const cell = document.createElement("th");
         cell.scope = "col";
@@ -373,13 +394,19 @@ window.ChronoBatch = (() => {
     byId("retry").hidden = !counts.failed;
     byId("cancel").disabled = byId("retry").disabled = busy || !online;
     const span = byId("span").value;
+    const risk = byId("risk").value;
     const limits = metrics.filter(metric => byId(metric.key).value !== "" || !byId(metric.key).validity.valid);
     const valid = limits.every(metric => byId(metric.key).validity.valid);
-    visible = members.map(run => ({ run, values: resultValues(run, span) })).filter(({ values }) => valid && limits.every(metric => {
-      const value = values[metric.key];
-      const bound = byId(metric.key).valueAsNumber;
-      return value !== null && (metric.min ? value >= bound : value <= bound);
-    }));
+    visible = members.map(run => ({ run, values: resultValues(run, span) })).filter(({ run, values }) => {
+      const matches = risk === "quality" ? run.quality?.warning_count > 0 :
+        risk === "sensitive" ? run.quality?.time_status === "sensitive" : values[risk] > 0;
+      if (!valid || (risk && !matches)) return false;
+      return limits.every(metric => {
+        const value = values[metric.key];
+        const bound = byId(metric.key).valueAsNumber;
+        return value !== null && (metric.min ? value >= bound : value <= bound);
+      });
+    });
     const sort = metrics.find(metric => metric.key === byId("order").value);
     if (sort) visible.sort((left, right) => {
       const first = left.values[sort.key];
@@ -387,13 +414,19 @@ window.ChronoBatch = (() => {
       if (first === null || second === null) return Number(first === null) - Number(second === null);
       return sort.min ? second - first : first - second;
     });
-    byId("filter-count").textContent = limits.length ? ` · ${limits.length} 项 · 显示 ${visible.length}/${members.length} 组` : "";
-    byId("definition").textContent = (!span ? "半径和结构净空取各活动段的最小值，拉力和干涉帧数取最大值。" : "")
-      + "每组显示最近一次尝试。筛选使用未舍入值，条件所需数据缺失时不纳入。";
+    const filterCount = limits.length + (risk ? 1 : 0);
+    byId("filter-count").textContent = filterCount ? ` · ${filterCount} 项 · 显示 ${visible.length}/${members.length} 组` : "";
+    const params = members[0].params;
+    const threshold = params.safety_gap_mm ?? 0;
+    const checks = !params.clearance ? "未检查净空" : threshold > 0
+      ? `安全间隙 ${threshold} mm。间隙不足只统计未干涉且净空低于该值的帧` : "检查净空，仅标记干涉";
+    byId("settings").textContent = `本批结构接触${params.contact ? "开启" : "关闭"}，夹具接触${params.fixture_contact ? "开启" : "关闭"}。${checks}。`;
+    byId("definition").textContent = (!span ? "半径和净空取各活动段的最小值，拉力和各项帧数取最大值。" : "")
+      + "每组显示最近一次尝试。按原始精度筛选，缺少所需读数的组合不纳入。";
     byId("filter-empty").hidden = visible.length > 0;
-    byId("filter-empty").textContent = valid ? "当前没有满足筛选条件的已完成算例。" : "请检查阈值。半径和拉力不能为负，干涉帧数需为非负整数。";
+    byId("filter-empty").textContent = valid ? "当前没有满足筛选条件的已完成算例。" : "请检查阈值。半径和拉力不能为负，帧数需为非负整数。";
     byId("export").disabled = !visible.length;
-    const key = JSON.stringify([online, busy, span, ...visible.map(({ run }) => [run.id, run.status, Math.round(run.progress * 100)])]);
+    const key = JSON.stringify([online, busy, span, threshold, ...visible.map(({ run, values }) => [run.id, run.status, Math.round(run.progress * 100), values])]);
     if (key === tableKey) return;
     tableKey = key;
     const body = byId("body");
@@ -406,6 +439,11 @@ window.ChronoBatch = (() => {
 
   function axisValue(run, axis) {
     return axis.span ? ChronoModels.line(run.model, axis.span)?.length_mm : run.model.cables.find(item => item.id === axis.cable)?.young_mpa;
+  }
+
+  function missingValue(run, metric) {
+    if (run.status !== "complete" || !metric.clearance) return "";
+    return run.params.clearance ? "无读数" : "未检查";
   }
 
   function buildRow(run, values) {
@@ -424,14 +462,23 @@ window.ChronoBatch = (() => {
       const cell = row.insertCell();
       cell.dataset.label = `${metric.label} (${metric.unit})`;
       const value = values[metric.key];
-      if (value === null) cell.textContent = run.status === "complete" && metric.clearance ? "未检查" : "—";
+      if (value === null) cell.textContent = missingValue(run, metric) || "—";
       else {
         const tiny = value !== 0 && Math.abs(value) < .5 * 10 ** -metric.digits;
         cell.textContent = tiny ? String(Number(value.toPrecision(3))) : value.toFixed(metric.digits);
         cell.title = `${value} ${metric.unit}`;
-        if (metric.clearance && (metric.min ? value < 0 : value > 0)) cell.className = "scan-error";
+        if (metric.clearance === "gap") {
+          if (value < 0) cell.className = "scan-error";
+          else if (values[metric.warning] > 0 && value < (run.params.safety_gap_mm ?? 0)) cell.className = "scan-warning";
+        } else if (metric.clearance && value > 0) {
+          cell.className = metric.clearance === "warning" ? "scan-warning" : "scan-error";
+        }
       }
     }
+    const quality = row.insertCell();
+    quality.dataset.label = "整组校验";
+    quality.textContent = run.status === "complete" ? `${qualityLabel(run)}${run.quality?.warning_count ? ` · ${run.quality.warning_count} 项提示` : ""}` : "—";
+    if (run.quality?.warning_count || ["sensitive", "insufficient"].includes(run.quality?.time_status)) quality.className = "scan-warning";
     const state = row.insertCell();
     state.textContent = run.status === "running" ? `${Math.round(run.progress * 100)}%` : states[run.status];
     state.dataset.status = run.status;
@@ -454,10 +501,16 @@ window.ChronoBatch = (() => {
   }
 
   function exportCSV() {
-    const lines = [["组合序号", "尝试次数", "状态", "线段", ...resultAxes.map(axis => `${axis.name} (${axis.unit})`), ...metrics.map(metric => `${metric.label} (${metric.unit})`), "算例 ID"]];
+    const lines = [["组合序号", "尝试次数", "状态", "线段", ...resultAxes.map(axis => `${axis.name} (${axis.unit})`),
+      "结构接触", "夹具接触", "净空检查", "安全间隙 (mm)", "实际梁单元", "实际积分细分", "整组步长校验", "整组提示数", "穿透阈值 (mm)",
+      ...metrics.map(metric => `${metric.label} (${metric.unit})`), "算例 ID"]];
     for (const { run, values } of visible) {
+      const { contact, fixture_contact, clearance, safety_gap_mm = 0 } = run.params;
       lines.push([run.batch_index, run.attempt, states[run.status], byId("span").selectedOptions[0].textContent,
-        ...resultAxes.map(axis => axisValue(run, axis)), ...metrics.map(metric => values[metric.key] ?? (run.status === "complete" && metric.clearance ? "未检查" : "")), run.id]);
+        ...resultAxes.map(axis => axisValue(run, axis)), contact ? "开启" : "关闭", fixture_contact ? "开启" : "关闭",
+        clearance ? "开启" : "关闭", clearance ? safety_gap_mm : "", run.params.elements, run.params.refinements,
+        qualityLabel(run), run.status === "complete" ? run.quality?.warning_count ?? "" : "", run.params.penetration_limit_mm ?? "",
+        ...metrics.map(metric => values[metric.key] ?? missingValue(run, metric)), run.id]);
     }
     const quote = value => typeof value !== "string" ? value : `"${/^[=+@-]/.test(value) ? "'" : ""}${value.replaceAll('"', '""')}"`;
     const text = lines.map(line => line.map(quote).join(",")).join("\r\n");

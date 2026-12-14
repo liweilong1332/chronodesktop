@@ -17,13 +17,14 @@ from chrono_runs import DEFAULTS, RunManager
 from chrono_model import choose_input_directory, draft_source, inspect_model, list_models, save_model
 from chrono_topology import MATERIAL, flexible, load_model, compatible
 from chrono_report import render_report
+from chrono_quality import TIME_LABELS
 import chrono_analysis
 from chrono_viewer import preview_data, viewer_data
 
 ANALYSIS = HERE.parent
 PORT = 48761
 APPLICATION = 'chrono-cable-workbench'
-WORKBENCH_VERSION = 3
+WORKBENCH_VERSION = 4
 BLENDER = Path('C:/Program Files/Blender Foundation/Blender 5.3/blender.exe')
 
 
@@ -39,6 +40,8 @@ def configuration(base, blender):
         'workbench_version': WORKBENCH_VERSION,
         'defaults': defaults,
         'can_delete_runs': True,
+        'can_verify_steps': True,
+        'time_labels': TIME_LABELS,
         'blender_available': blender is not None,
         'model_name': model['name'],
         'input_label': model['name'],

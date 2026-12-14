@@ -123,6 +123,10 @@ def project(point, edge, first, last, seed):
     return coordinate, normal
 
 
+class GuideTrackingError(ValueError):
+    """A sliding support has left the two elements available for this step."""
+
+
 class SlidingGuide:
     """A moving eye on a continuous Hermite centerline, including nodal moment work."""
 
@@ -137,6 +141,8 @@ class SlidingGuide:
         self.stiffness = stiffness
         self.seed = 0.
         self.target = trajectory[0]
+        self.start_target = self.target
+        self.start_time = system.GetChTime()
         self.container = None
         self.bind()
 
@@ -163,6 +169,8 @@ class SlidingGuide:
         return coordinate + side, normal
 
     def advance(self, previous, following, fraction):
+        self.start_time = self.system.GetChTime()
+        self.start_target = self.target
         self.target = (1.-fraction)*self.trajectory[previous] + fraction*self.trajectory[following]
         coordinate, _ = self.location()
         if abs(coordinate) > .75:
@@ -177,7 +185,7 @@ class SlidingGuide:
     def measure(self):
         coordinate, normal = self.location()
         if not abs(coordinate) <= 1.+1.e-6:
-            raise ValueError(f'滑动导向 {self.name} 超出可追踪区间。请核对导向轨迹、线长或增加积分细分。')
+            raise GuideTrackingError(self.name)
         error = np.linalg.norm(normal)
         neighbour = self.index + (1 if coordinate >= 0 else -1)
         position = self.arc[self.index] + abs(coordinate)*(self.arc[neighbour]-self.arc[self.index])
@@ -190,8 +198,10 @@ def guide_load(ch, guide, nodes):
             return True
 
         def ComputeQ(self, state, velocity):
+            """Rebinding can make HHT re-evaluate the old load before computing the new one."""
+            target = guide.start_target if self.GetChTime() <= guide.start_time else guide.target
             raw = state.GetVectorData(21)
-            side = -1 if (guide.target-raw[7:10]) @ _axis(raw[10:14]) < 0. else 0
+            side = -1 if (target-raw[7:10]) @ _axis(raw[10:14]) < 0. else 0
             start = 7*(side+1)
             values = raw[start:start+14]
             point = np.asarray(values[:3])
@@ -199,7 +209,7 @@ def guide_load(ch, guide, nodes):
             length = max(np.linalg.norm(edge), 1.e-15)
             first = _axis(values[3:7])
             last = _axis(values[10:14])
-            coordinate, normal = project(point-guide.target, edge, length*first, length*last, guide.seed-side)
+            coordinate, normal = project(point-target, edge, length*first, length*last, guide.seed-side)
             force = -guide.stiffness*normal
             remainder = 1.-coordinate
             blend = (1.+2*coordinate)*remainder**2

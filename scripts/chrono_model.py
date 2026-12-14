@@ -10,6 +10,7 @@ from threading import Lock
 from uuid import uuid4
 from zipfile import BadZipFile
 
+from chrono_quality import mesh_elements
 from chrono_runs import (INPUT_FILES, SOURCE_TOLERANCE, input_digest, input_directory, normalized_parameters,
                          validate_display_geometry, validate_source_timeline)
 from chrono_topology import configured_model, flexible, load_model, read_model
@@ -66,6 +67,9 @@ def inspect_model(base, settings):
         model = configured_model(original, params)
         reference = validate_source_timeline(folder / INPUT_FILES[0], params, model)
         validate_display_geometry(folder, reference, model)
+        planned_elements = mesh_elements(folder / INPUT_FILES[0], model, params)
+        if planned_elements != params['elements']:
+            validate_source_timeline(folder / INPUT_FILES[0], dict(params, elements=planned_elements), model)
         with np.load(folder / INPUT_FILES[0], allow_pickle=False) as motion:
             frames, times = motion['frames'], motion['times_s']
             positions = motion['anchor_positions']
@@ -87,7 +91,7 @@ def inspect_model(base, settings):
     return dict(folder=str(folder), digest=digest, first=float(frames[0]),
                 last=float(frames[-1]), checked_until=float(frames[count - 1]),
                 rate=rate, fps=fps, subframes_per_frame=subframes, parts=parts, fixtures=fixtures,
-                distances=distances, model=model)
+                planned_elements=planned_elements, distances=distances, model=model)
 
 
 def draft_source(base, run):

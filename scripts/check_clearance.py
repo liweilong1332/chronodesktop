@@ -14,7 +14,8 @@ from mathutils.kdtree import KDTree
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from chrono_topology import cable_map, flexible, index_by_id, load_model, path_slice, result_model, spans
+from chrono_contact import projected_arc
+from chrono_topology import cable_map, flexible, index_by_id, load_model, path_slice, result_model, safety_gap_mm, spans
 
 
 SAMPLE_STEP = 0.002
@@ -32,17 +33,25 @@ class Surface:
         self.tree = BVHTree.FromPolygons(vertices.tolist(), triangles.tolist(), all_triangles=True)
         self.origins = transforms[:, :3, 3]
 
-    def check(self, index, curve, samples, sample_arc, exclusion):
+    def check(self, index, samples, sample_arc, exclusion):
         origin = self.origins[index]
         inv = self.transform[index]
-        xyz = (samples-origin) @ inv
-        allowed = np.ones(len(samples), dtype=bool)
         if exclusion:
             center, width = exclusion
-            allowed = abs(sample_arc - center) >= width
+            for boundary in (center - width, center + width):
+                right = np.searchsorted(sample_arc, boundary)
+                if 0 < right < len(sample_arc) and sample_arc[right] > boundary:
+                    ratio = (boundary - sample_arc[right - 1]) / (sample_arc[right] - sample_arc[right - 1])
+                    point = samples[right - 1] + ratio * (samples[right] - samples[right - 1])
+                    samples = np.insert(samples, right, point, axis=0)
+                    sample_arc = np.insert(sample_arc, right, boundary)
+            allowed = (sample_arc <= center - width) | (sample_arc >= center + width)
+        else:
+            allowed = np.ones(len(samples), dtype=bool)
+        xyz = (samples-origin) @ inv
         bounds = np.linalg.norm(np.maximum(np.maximum(self.low - xyz, xyz - self.high), 0), axis=1)
         distance = float('inf')
-        nearest = None
+        nearest = nearest_hit = None
         for i in np.argsort(bounds):
             if bounds[i] > distance:
                 break
@@ -51,23 +60,24 @@ class Surface:
             hit, _, _, gap = self.tree.find_nearest(Vector(xyz[i]), min(distance, 1.e20))
             if gap is None:
                 continue
-            distance = float(np.linalg.norm(xyz[i] - np.array(hit)))
+            nearest_hit = np.array(hit)
+            distance = float(np.linalg.norm(xyz[i] - nearest_hit))
             nearest = i
-        local_curve = xyz if exclusion else (curve-origin) @ inv
-        begins, ends = local_curve[:-1], local_curve[1:]
+        begins, ends = xyz[:-1], xyz[1:]
         crosses_box = np.all((np.minimum(begins, ends) <= self.high+1e-7) & (np.maximum(begins, ends) >= self.low-1e-7), axis=1)
-        first_hit = None
+        if exclusion:
+            crosses_box &= (sample_arc[1:] <= center - width) | (sample_arc[:-1] >= center + width)
         for i in np.flatnonzero(crosses_box):
-            if exclusion and not (allowed[i] and allowed[i+1]):
-                continue
             vector = Vector(ends[i] - begins[i])
             if vector.length <= 1e-10:
                 continue
             hit, _, _, gap = self.tree.ray_cast(Vector(begins[i]), vector, vector.length)
             if gap is not None:
-                first_hit = origin + self.transform[index] @ np.array(hit)
-                break
-        return distance, nearest, first_hit
+                point = origin + inv @ np.array(hit)
+                return 0., sample_arc[i] + gap, point, point, True
+        if nearest is None:
+            return distance, None, None, None, False
+        return distance, sample_arc[nearest], samples[nearest], origin + inv @ nearest_hit, False
 
 
 def densify(points):
@@ -128,28 +138,42 @@ def load_surfaces(directory, motion, fixture=False):
         ]
 
 
-def nearest_block(surfaces, index, curve, samples, arc, own_clips, radius):
+def nearest_block(surfaces, index, samples, arc, own_clips, radius):
     best = float('inf')
-    hit_name, hit_arc, hit_point = '', None, None
+    hit_name, hit_arc, hit_point, hit_surface_point = '', None, None, None
     crossings, violations = [], []
     for surface in surfaces:
         clamp = own_clips.get(surface.name)
-        distance, at, through = surface.check(index, curve, samples, arc, clamp)
-        if distance < best:
+        distance, at, point, surface_point, through = surface.check(index, samples, arc, clamp)
+        if distance < best or (through and not crossings):
             best = distance
             hit_name = surface.name
-            hit_arc = float(arc[at])*1000
-            hit_point = (samples[at]*1000).tolist()
-        if through is not None:
+            hit_arc = float(at)*1000
+            hit_point = (point*1000).tolist()
+            hit_surface_point = (surface_point*1000).tolist()
+        if through:
             crossings.append(surface.name)
-        if through is not None or distance < radius:
+        if through or distance < radius:
             violations.append(surface.name)
     return dict(gap_mm=1000*(best-radius) if np.isfinite(best) else None,
-                distance_mm=1000*best if np.isfinite(best) else None, part=hit_name, arc_mm=hit_arc, point_mm=hit_point,
+                distance_mm=1000*best if np.isfinite(best) else None, part=hit_name, arc_mm=hit_arc,
+                point_mm=hit_point, surface_point_mm=hit_surface_point,
                 crossed=bool(crossings), crossings=tuple(crossings), collision=bool(violations), violations=tuple(violations))
 
 
-def check_span(motion, rigid, fixtures, run, radius, model, fixed_gaps=None):
+def surface_columns(kind, block, threshold):
+    gap = block['gap_mm']
+    columns = dict(available=gap is not None, gap_mm=gap, center_distance_mm=block['distance_mm'],
+                   uncertainty_mm=SAMPLE_STEP*500, closest_part=block['part'], closest_arc_mm=block['arc_mm'],
+                   closest_point_mm=block['point_mm'], closest_surface_point_mm=block['surface_point_mm'],
+                   centerline_crossing=block['crossed'] if gap is not None else None,
+                   crossed_parts=' | '.join(block['crossings']), interference=block['collision'] if gap is not None else None,
+                   interference_parts=' | '.join(block['violations']),
+                   warning=(not block['collision'] and 0 <= gap < threshold) if gap is not None else None)
+    return {f'{kind}_{key}': value for key, value in columns.items()}
+
+
+def check_span(motion, rigid, fixtures, run, radius, model, fixed_gaps=None, threshold=0.):
     span = str(run['span'])
     definition = index_by_id(spans(model))[span]
     frames = run['frames']
@@ -175,12 +199,12 @@ def check_span(motion, rigid, fixtures, run, radius, model, fixed_gaps=None):
                 continue
             if endpoints[owner]['constraint'] == 'sliding' or owner in definition['guides']:
                 position = motion['anchor_positions'][index, point_indices[owner]]
-                center = arc[np.linalg.norm(samples - position, axis=1).argmin()]
+                center = projected_arc(samples, arc, position)
             else:
                 center = 0 if owner == definition['from'] else arc[-1]
             own_clips[clip['name']] = (center, clip['exclusion_mm']/1000)
-        block = nearest_block(rigid, index, curve, samples, arc, {}, radius)
-        fixture = nearest_block(fixtures, index, curve, samples, arc, own_clips, radius)
+        block = nearest_block(rigid, index, samples, arc, {}, radius)
+        fixture = nearest_block(fixtures, index, samples, arc, own_clips, radius)
         self_distance = contact_between((samples, arc), (samples, arc), second_is_same=True, neighbor=max(NEIGHBOR_ARC, 6*radius))
         if fixed_gaps is None:
             fixed_gap = min((pair_gap(definition, other, (samples, arc),
@@ -190,14 +214,8 @@ def check_span(motion, rigid, fixtures, run, radius, model, fixed_gaps=None):
             fixed_gap = fixed_gaps[row]
         results.append(dict(
             frame=float(frames[row]), time_s=float(times[row]), cycle=int(cycles[row]),
-            structure_available=bool(rigid),
-            structure_gap_mm=block['gap_mm'], structure_center_distance_mm=block['distance_mm'],
-            structure_uncertainty_mm=SAMPLE_STEP*500,
-            structure_closest_part=block['part'], structure_closest_arc_mm=block['arc_mm'], structure_closest_point_mm=block['point_mm'],
-            structure_centerline_crossing=block['crossed'], structure_crossed_parts=' | '.join(block['crossings']),
-            structure_interference=block['collision'], structure_interference_parts=' | '.join(block['violations']),
-            fixture_gap_mm=fixture['gap_mm'], fixture_centerline_crossing=fixture['crossed'], fixture_interference=fixture['collision'],
-            fixture_interference_parts=' | '.join(fixture['violations']),
+            safety_gap_mm=threshold,
+            **surface_columns('structure', block, threshold), **surface_columns('fixture', fixture, threshold),
             self_gap_within_mm=1000*(self_distance-2*radius) if np.isfinite(self_distance) else None, self_overlap=self_distance<2*radius,
             self_gap_against_fixed_mm=float(fixed_gap) if np.isfinite(fixed_gap) else None, fixed_span_overlap=bool(fixed_gap<0),
         ))
@@ -207,7 +225,8 @@ def check_span(motion, rigid, fixtures, run, radius, model, fixed_gaps=None):
 
 
 def summaries(records, reference):
-    keys = ('structure_centerline_crossing', 'structure_interference', 'fixture_interference', 'self_overlap', 'fixed_span_overlap')
+    keys = ('structure_centerline_crossing', 'structure_interference', 'structure_warning',
+            'fixture_centerline_crossing', 'fixture_interference', 'fixture_warning', 'self_overlap', 'fixed_span_overlap')
     phases = {'all': records}
     for row in records:
         phase = 'before_reference' if row['frame'] < reference else f'cycle_{row["cycle"]}'
@@ -216,7 +235,9 @@ def summaries(records, reference):
     for name, group in phases.items():
         result[name] = dict(samples=len(group))
         for key in keys:
-            result[name][key] = dict(count=sum(row[key] for row in group), intervals=interval_records(group, key))
+            valid = [row for row in group if row[key] is not None]
+            result[name][key] = dict(count=sum(row[key] for row in valid) if valid else None,
+                                     samples=len(valid), intervals=interval_records(valid, key))
         for key in ('structure_gap_mm', 'fixture_gap_mm', 'self_gap_within_mm', 'self_gap_against_fixed_mm'):
             extreme = min((row for row in group if row[key] is not None), key=lambda row: row[key], default=None)
             result[name][key] = extreme
@@ -247,16 +268,20 @@ def write_results(prefix, name, radius, results, model):
         writer.writeheader()
         writer.writerows(results)
     summary = summaries(results, model['motion']['reference_frame'])
-    report = dict(source_run=name, radius_mm=1000*radius, separate_arc_mm=1000*max(NEIGHBOR_ARC, 6*radius),
+    report = dict(source_run=name, radius_mm=1000*radius, safety_gap_mm=results[0]['safety_gap_mm'],
+                  separate_arc_mm=1000*max(NEIGHBOR_ARC, 6*radius),
                   fixture_exclusions=model['fixtures'], sample_step_mm=1000*SAMPLE_STEP, summary=summary)
     prefix.with_suffix('.json').write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
     print(name, 'poses', len(results), 'structural crossings', summary['all']['structure_centerline_crossing']['count'],
           'structure interference', summary['all']['structure_interference']['count'],
-          'minimum sampled structure surface gap (mm)', (summary['all']['structure_gap_mm'] or {}).get('structure_gap_mm'), flush=True)
+          'minimum sampled structure surface gap (mm)', (summary['all']['structure_gap_mm'] or {}).get('structure_gap_mm'),
+          'fixture interference', summary['all']['fixture_interference']['count'],
+          'minimum sampled fixture surface gap (mm)', (summary['all']['fixture_gap_mm'] or {}).get('fixture_gap_mm'), flush=True)
 
 
 def assembly(folder, motion, model, rigid, fixtures):
     destination = folder / 'clearance'
+    threshold = safety_gap_mm(folder)
     destination.mkdir(exist_ok=True)
     runs = {span['id']: read_run(folder / (span['id'] + '.npz')) for span in flexible(model)}
     first = next(iter(runs.values()))
@@ -298,7 +323,7 @@ def assembly(folder, motion, model, rigid, fixtures):
                     gaps = fixed_gaps[right if left in fixed else left]
                     gaps[row] = min(gaps[row], gap)
             for key, record in fixed.items():
-                block = nearest_block(rigid, index, lines[key][row], *dense[key], {}, radii[key])
+                block = nearest_block(rigid, index, *dense[key], {}, radii[key])
                 gap = block['gap_mm']
                 fixed_writer.writerow((cycle, frame, when, key, gap, block['part'], block['collision'] if rigid else None))
                 if gap is not None:
@@ -309,7 +334,7 @@ def assembly(folder, motion, model, rigid, fixtures):
         if not record['samples']:
             record['interference_frames'] = None
     for key, run in runs.items():
-        results = check_span(motion, rigid, fixtures, run, radii[key], model, fixed_gaps[key])
+        results = check_span(motion, rigid, fixtures, run, radii[key], model, fixed_gaps[key], threshold)
         write_results(destination / key, key + '.npz', radii[key], results, model)
     summary = dict(pairs=list(pairs.values()), fixed=fixed, sample_step_mm=1000*SAMPLE_STEP,
                    adjacent_exclusion='max(24 mm, 3 × sum of radii) along connected centerline')
@@ -341,7 +366,7 @@ def main(argv):
         return assembly(args.run_folder, motion, model, rigid, fixtures)
     run = read_run(args.run)
     radius = float(run['diameter_m'])/2
-    results = check_span(motion, rigid, fixtures, run, radius, model)
+    results = check_span(motion, rigid, fixtures, run, radius, model, threshold=safety_gap_mm(args.run.parent))
     write_results(args.output_prefix, args.run.name, radius, results, model)
 
 

@@ -54,7 +54,7 @@
         <section class="model-scene panel" aria-label="运动输入预览">
           <div id="model-viewer" class="cv-root" hidden></div>
           <div class="model-motion"><strong id="model-name"></strong><span id="model-motion"></span></div>
-          <p class="hint">点选夹点或线段编辑属性。预览显示导出的初始走线，修改长度后的变形需重新求解。</p>
+          <p class="hint">点选夹具可核对所属夹点和安装排除区。预览显示初始走线，修改工况后的变形需重新求解。</p>
         </section>
         <aside class="model-inspector panel">
           <h2>对象属性</h2>
@@ -70,7 +70,7 @@
       <form id="model-import" novalidate>
         <div class="panel-heading"><h2 id="model-dialog-title">导入模型</h2><button type="button" class="button compact" id="model-close">关闭</button></div>
         <div id="model-create-help" hidden>
-          <p>在 Blender 中新建走线，标记各条线缆、夹点和结构，导出运动与网格后在此导入。</p>
+          <p>在 Blender 中新建走线，标记线缆、夹点、结构与夹具，导出运动与网格后在此导入。</p>
           <div class="button-row">
             <a class="button compact accent" href="/assets/chrono_blender.py" download>下载 Blender 插件</a>
             <a class="button compact secondary" href="/assets/GPL-3.0-or-later.txt" download>插件许可 · GPL-3.0-or-later</a>
@@ -141,11 +141,42 @@
               </label>
               <p id="contact-hint" class="hint check-hint">活动段节点可与随动刚体网格接触。</p>
               <label class="check">
+                <input name="fixture_contact" type="checkbox" aria-describedby="fixture-hint" aria-controls="fixture-fields">
+                <span>求解时计算夹具接触</span>
+              </label>
+              <p id="fixture-hint" class="hint check-hint"></p>
+              <p id="contact-spacing-hint" class="hint check-hint" role="status" hidden></p>
+              <label class="check">
                 <input name="clearance" type="checkbox" checked aria-describedby="clearance-hint">
-                <span>求解后检查结构净空</span>
+                <span>求解后检查净空与干涉</span>
               </label>
               <p id="clearance-hint" class="hint check-hint">用后台 Blender 逐帧检查间隙和干涉。</p>
+              <fieldset id="safety-fields">
+                <label class="field"><span>安全间隙 <span class="unit-text">mm</span></span><input name="safety_gap_mm" type="number" min="0" step="any" value="0" required aria-describedby="safety-hint"></label>
+                <p id="safety-hint" class="hint">活动段与结构、夹具的净空低于此值时预警。设为 0 只标干涉。</p>
+              </fieldset>
             </div>
+            <details class="disclosure settings-details" id="quality-settings" hidden>
+              <summary>求解校验与自动加密</summary>
+              <div class="advanced-group">
+                <label class="check"><input type="checkbox" name="verify_steps" aria-controls="verify-fields" aria-describedby="verify-hint"><span>自动减半步长并复算</span></label>
+                <p id="verify-hint" class="hint"></p>
+                <fieldset class="dependent-fields" id="verify-fields" hidden disabled>
+                  <div class="field-grid">
+                    <label class="field"><span>最多加密次数</span><input name="max_doublings" type="number" min="1" max="4" step="1" value="2" required></label>
+                    <label class="field"><span>力与曲率容差 <span class="unit-text">%</span></span><input name="tolerance_pct" type="number" min="0" max="100" step="any" data-positive value="5" required></label>
+                    <label class="field"><span>位置与距离容差 <span class="unit-text">mm</span></span><input name="tolerance_mm" type="number" min="0" step="any" data-positive value="0.1" required></label>
+                  </div>
+                  <p class="hint">力和曲率允许相差两档最大绝对值的一定比例，另加 0.001 N 或 0.001 m⁻¹。相邻两档满足全部容差后停止。HHT 未收敛或导向越界也会消耗一次加密机会。</p>
+                </fieldset>
+              </div>
+              <div class="advanced-group">
+                <label class="check"><input type="checkbox" name="auto_mesh" aria-describedby="auto-mesh-hint"><span>按线径加密梁网格</span></label>
+                <p class="hint" id="auto-mesh-hint">开启结构或夹具接触后，初始节点最大间距以 0.75 倍线径为目标，各档共用网格。自动加密上限为每段 512 个单元，手动设置可更高。点「检查模型」查看预计单元数。节点球仍可能漏检窄障碍。</p>
+                <label class="field dependent-fields"><span>接触穿透报警阈值 <span class="unit-text">mm</span></span><input name="penetration_limit_mm" type="number" min="0" step="any" value="0.5" required></label>
+                <p class="hint">记录每个积分步的接触峰值。默认阈值仅供初筛，请按项目要求调整。穿透报警和几何安全间隙分别判断。</p>
+              </div>
+            </details>
             <details class="disclosure settings-details" id="loads-details">
               <summary>载荷与接触</summary>
               <div class="advanced-group">
@@ -179,13 +210,29 @@
                   </div>
                 </fieldset>
               </fieldset>
+              <fieldset id="fixture-fields" class="advanced-group contact-fields" hidden disabled>
+                <legend>夹具接触参数</legend>
+                <p class="hint material-hint">仅用于活动段与夹具网格。夹紧、铰接和穿线仍由夹点约束决定。</p>
+                <div class="field-grid">
+                  <label class="field"><span>法向刚度 <span class="unit-text">N/m</span></span><input name="fixture_kn" type="number" min="0" step="any" value="300" data-positive required></label>
+                  <label class="field"><span>法向阻尼 <span class="unit-text">s⁻¹</span></span><input name="fixture_gn" type="number" min="0" step="any" value="0.025" required></label>
+                  <label class="field"><span>滑动摩擦系数 μ</span><input name="fixture_mu" type="number" min="0" step="any" value="0" aria-describedby="fixture-friction-hint" required></label>
+                </div>
+                <fieldset id="fixture-friction-fields" class="dependent-fields" disabled>
+                  <legend id="fixture-friction-hint" class="hint">μ 大于 0 时启用夹具切向接触参数。</legend>
+                  <div class="field-grid">
+                    <label class="field"><span>切向刚度 <span class="unit-text">N/m</span></span><input name="fixture_kt" type="number" min="0" step="any" value="300" required></label>
+                    <label class="field"><span>切向阻尼 <span class="unit-text">s⁻¹</span></span><input name="fixture_gt" type="number" min="0" step="any" value="0" required></label>
+                  </div>
+                </fieldset>
+              </fieldset>
             </details>
             <details class="disclosure" id="advanced-details">
               <summary>高级参数</summary>
               <div class="advanced-group">
                 <h3>工况与求解</h3>
                 <div class="field-grid">
-                  <label class="field"><span>每段梁单元数</span><input name="elements" type="number" min="4" step="1" value="72" required></label>
+                  <label class="field"><span>每段梁单元数</span><input name="elements" type="number" min="4" step="1" value="72" aria-describedby="contact-spacing-hint" required></label>
                   <label class="field"><span>运行循环数</span><input name="cycles" type="number" min="1" step="1" value="1" required></label>
                   <label class="field"><span>截止源帧</span><input name="until" type="number" step="any" required></label>
                   <label class="field"><span>每子步积分细分</span><input name="refinements" type="number" min="1" step="1" value="2" required></label>
@@ -264,7 +311,7 @@
           <p id="form-error" class="notification error" role="alert" hidden></p>
           <p id="form-note" class="hint form-note" role="status" hidden></p>
           <p id="active-run-note" class="hint form-note" hidden><a id="show-active-run" href="#results-title">查看当前算例</a><span id="active-run-hint"></span></p>
-          <p id="update-note" class="hint form-note" role="status" hidden>请在旧启动窗口按 Ctrl+C，再双击 start.cmd 加载新版本。</p>
+          <p id="update-note" class="hint form-note" role="status" hidden>请等当前计算结束后，在旧启动窗口按 Ctrl+C，再双击 start.cmd 加载新版求解校验。</p>
           </div>
         </form>
       </section>
@@ -323,6 +370,25 @@
               <progress id="run-progress" max="1" value="0" aria-labelledby="progress-stage"></progress>
             </div>
             <p id="run-message" class="notification" hidden></p>
+            <details id="quality-result" class="disclosure" hidden>
+              <summary></summary>
+              <div id="quality-body"></div>
+            </details>
+
+            <section id="clearance-panel" hidden>
+              <div class="gap-choices" role="group" aria-label="选择净空检查对象">
+                <button type="button" data-surface="structure"><span>结构净空</span><strong></strong></button>
+                <button type="button" data-surface="fixture"><span>夹具净空</span><strong></strong></button>
+              </div>
+              <div class="panel-heading"><h4 id="clearance-title"></h4><button type="button" class="jump-link" id="locate-gap">三维定位</button></div>
+              <p id="clearance-detail"></p>
+              <div class="event-nav" id="event-nav">
+                <button class="button compact" type="button" id="prev-event" aria-label="上一个异常区间">‹</button>
+                <select id="events" aria-label="干涉与间隙不足区间"></select>
+                <button class="button compact" type="button" id="next-event" aria-label="下一个异常区间">›</button>
+              </div>
+              <button id="worst-gap" type="button" class="jump-link">定位最小净空</button>
+            </section>
 
             <section id="metrics-section" class="metrics" aria-labelledby="metrics-title" hidden>
               <div class="panel-heading"><h4 id="metrics-title">线缆指标</h4><div class="span-switch" role="group" aria-label="结果线段"></div></div>
@@ -334,17 +400,6 @@
               <p id="metrics-hint" class="hint"></p>
             </section>
             <section id="pair-section" hidden><h4>线间与固定段净空</h4><div id="pair-list"></div><p class="hint">按最小净空排序。点选可定位到对应轮次和帧。</p></section>
-
-            <section id="clearance-panel" hidden>
-              <div class="panel-heading"><h4 id="clearance-title"></h4><span id="clearance-gap"></span></div>
-              <p id="clearance-detail"></p>
-              <div class="event-nav" id="event-nav">
-                <button class="button compact" type="button" id="prev-event" aria-label="上一个干涉区间">‹</button>
-                <select id="events" aria-label="干涉区间"></select>
-                <button class="button compact" type="button" id="next-event" aria-label="下一个干涉区间">›</button>
-              </div>
-              <button id="worst-gap" type="button" class="jump-link">定位最小净空</button>
-            </section>
 
             <section id="replay-section" class="replay" aria-labelledby="replay-title" hidden>
               <div class="panel-heading"><h4 id="replay-title">Chrono 原生回放</h4><label class="check"><input type="checkbox" id="replay-here" checked>从当前帧打开</label></div>
@@ -377,6 +432,7 @@
             <div class="button-row run-actions">
               <button id="open-folder" class="button secondary compact" type="button" hidden>打开结果文件夹</button>
               <button id="cancel-run" class="button danger compact" type="button" hidden>取消计算</button>
+              <button id="refine-run" class="button secondary compact" type="button" aria-controls="advanced-details" title="仅载入待算参数并加密积分，保留原记录，不自动提交。" hidden></button>
               <button id="retry-run" class="button accent compact" type="button" hidden>重新提交</button>
             </div>
             <p id="action-message" class="notification" role="status" hidden></p>

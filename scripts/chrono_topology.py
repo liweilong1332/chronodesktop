@@ -190,17 +190,40 @@ def configured_model(source, params):
     for anchor in model['anchors']:
         if anchor['id'] in constraints:
             anchor['constraint'] = constraints[anchor['id']]
+    bindings = params.get('fixture_bindings', {})
+    fixtures = {item['name']: item for item in model['fixtures']}
+    if not isinstance(bindings, dict) or bindings.keys() - fixtures.keys():
+        raise ValueError('夹具设置与当前模型不匹配，请重新载入。')
+    for name, binding in bindings.items():
+        if not isinstance(binding, dict) or binding.keys() != {'anchor_id', 'exclusion_mm'}:
+            raise ValueError(f'请核对夹具 {name} 的所属夹点和安装排除长度。')
+        if binding['anchor_id'] is not None and not isinstance(binding['anchor_id'], str):
+            raise ValueError(f'夹具 {name} 的所属夹点应为夹点 ID 或留空。')
+        _number(binding['exclusion_mm'], f'{name} 的安装排除长度', zero=True)
+        fixtures[name].update(anchor_id=binding['anchor_id'] or None,
+                              exclusion_mm=binding['exclusion_mm'] if binding['anchor_id'] else 0.)
     for cable in model['cables']:
         overrides = materials.get(cable['id'], {})
         if not isinstance(overrides, dict) or overrides.keys() - set(MATERIAL):
             raise ValueError(f'{cable["name"]} 的材料字段无效。')
         cable.update(overrides)
-        if params.get('contact') and isinstance(cable['diameter_mm'], (int, float)) and cable['diameter_mm'] <= .2:
-            raise ValueError('启用结构接触时外径需大于 0.2 mm。')
+        if ((params.get('contact') or params.get('fixture_contact'))
+                and isinstance(cable['diameter_mm'], (int, float)) and cable['diameter_mm'] <= .2):
+            raise ValueError('启用结构或夹具接触时外径需大于 0.2 mm。')
     for span in flexible(model):
         key = span['id']
         span['length_mm'] = lengths.get(key, span['length_mm'])
     return validate(model)
+
+
+def safety_gap_mm(folder):
+    status = Path(folder) / 'run.json'
+    if not status.is_file():
+        return 0.
+    threshold = json.loads(status.read_text(encoding='utf-8-sig')).get('params', {}).get('safety_gap_mm', 0.)
+    if type(threshold) not in (int, float) or not isfinite(threshold) or threshold < 0:
+        raise ValueError('安全间隙应为非负有限数值。')
+    return float(threshold)
 
 
 def result_model(folder):

@@ -4,6 +4,7 @@ window.ChronoCurves = (() => {
   const standard = {
     radius: ["最小弯曲半径", "mm", "min"],
     gap: ["最小采样结构净空", "mm", "min"],
+    fixture_gap: ["最小采样夹具净空", "mm", "min"],
     max_fx: ["最大轴力 Fx", "N", "max"],
     min_fx: ["最小轴力 Fx", "N", "min"],
     mz: ["最大绝对弯矩 |Mz|", "mN·m", "max"],
@@ -19,6 +20,10 @@ window.ChronoCurves = (() => {
   let definitions = standard;
   const cache = new Map();
   const profile = () => metric.startsWith("arc_");
+  const stepCurve = () => metric.startsWith("step_");
+  const sampledContact = () => /^(rigid_contact|cable_contact|fixture_contact|fixture_friction)_/.test(metric);
+  const stepName = point => point.step === 0 ? "初态" : `第 ${point.step} 步开始`;
+  const gapSurface = () => metric === "fixture_gap" ? "fixture" : metric === "gap" ? "structure" : undefined;
   const label = (key = metric) => {
     if (key === "start_force" && state.segment?.from) return `${state.segment.from}夹口反力`;
     if (key === "end_force" && state.segment?.to) return `${state.segment.to}夹口反力`;
@@ -116,9 +121,14 @@ window.ChronoCurves = (() => {
       mz: "每个保存帧取各单元起点、中点、终点的最大 |Mz|。",
       max_fx: "取单元中点 Fx 的最大值，正为拉伸。",
       min_fx: "取单元中点 Fx 的最小值，负为受压。",
-      gap: "负值表示采样干涉。",
+      fixture_contact_sum_of_pair_force_N: "各接触对的力幅值之和，不代表合力。",
+      fixture_friction_peak_N: "取每个采样时刻最大的单对切向接触力。",
+      fixture_contact_peak_N: "取每个采样时刻最大的单对接触力，含摩擦分量。",
     };
-    find(".curve-help").textContent = `${notes[metric] || ""}${instructions} 横向框选放大，方向键移动，回车定位。`;
+    const gapNote = `负值表示采样干涉。${state.threshold > 0 ? `浅黄区为当前安全间隙 ${state.threshold} mm 以下的非负净空。` : ""}`;
+    const timing = stepCurve() ? "横轴为每步开始的检测时刻。初态与第 1 步均在 0 秒，用方向键区分。" :
+      sampledContact() ? "按源运动采样，帧号和时间标在步末。除初态外，接触检测早一个积分步。" : "";
+    find(".curve-help").textContent = `${gapSurface() ? gapNote : notes[metric] || ""}${timing}${instructions} 横向框选放大，方向键移动，回车定位。`;
   }
 
   function setMetric(key, point = null) {
@@ -126,7 +136,7 @@ window.ChronoCurves = (() => {
     focusPoint = point;
     if (point) {
       hover = null;
-      if (zoom && (point.time_s < zoom[0] || point.time_s > zoom[1])) zoomTo(null);
+      if (zoom && (point.jumpStep != null || point.time_s < zoom[0] || point.time_s > zoom[1])) zoomTo(null);
     }
     metric = key;
     if (profile()) arcKey = key;
@@ -159,8 +169,11 @@ window.ChronoCurves = (() => {
     const before = state;
     state = { ...input, index: input.index ?? 0 };
     if (before.span !== state.span || before.id !== state.id) {
-      const diagnostics = state.analysis?.[state.span]?.diagnostics || [];
+      const result = state.analysis?.[state.span];
+      const diagnostics = [...(result?.diagnostics || []), ...(result?.step_curves || [])];
       definitions = { ...standard, ...Object.fromEntries(diagnostics.map(item => [item.key, [item.label, item.unit, "max"]])) };
+      if (!result?.clearance) delete definitions.gap;
+      if (!result?.fixture_clearance) delete definitions.fixture_gap;
       if (!Object.hasOwn(definitions, timeKey)) timeKey = "radius";
       if (!Object.hasOwn(definitions, metric)) metric = timeKey;
       focusPoint = null;
@@ -190,6 +203,7 @@ window.ChronoCurves = (() => {
     } else if (active && (!profile() || active.poseIndex === state.index)) {
       if (before.index !== state.index) selection = null;
       overlay();
+      jumpToStep();
       return;
     }
     loading?.abort();
@@ -223,6 +237,7 @@ window.ChronoCurves = (() => {
       message(reference?.reason ? `基准曲线不可用，${reference.reason.message}` :
         baseIndex < 0 ? "基准算例没有对应轮次与帧，仅展示当前曲线。" : "");
       draw();
+      jumpToStep();
       if (profile() && index !== state.index) update(state);
     });
   }
@@ -232,7 +247,7 @@ window.ChronoCurves = (() => {
     const saved = series.analysis.frames[index];
     const isBase = series === baseline;
     const result = {
-      ...saved, index, isBase, span: state.span, color: color(), value: series.y[row], unit: unit(),
+      ...saved, index, isBase, span: state.span, color: color(), surface:gapSurface(), value: series.y[row], unit: unit(),
       label: (isBase ? "基准 · " : "") + label(),
     };
     if (profile()) {
@@ -243,7 +258,20 @@ window.ChronoCurves = (() => {
       result.frame = series.frame[row];
       result.time_s = series.x[row];
     }
+    if (series.timing === "step_start") result.step = row;
     return result;
+  }
+
+  function jumpToStep() {
+    const row = focusPoint?.jumpStep;
+    if (row == null) return;
+    focusPoint = null;
+    if (active.timing !== "step_start" || !Number.isInteger(row) || row < 0 || row >= active.y.length) {
+      message("峰值步号与已保存的接触记录不匹配。", true);
+      return;
+    }
+    seek(active, row);
+    root.scrollIntoView({block:"nearest"});
   }
 
   function seek(series, row) {
@@ -353,7 +381,8 @@ window.ChronoCurves = (() => {
     const left = width < 380 ? 52 : 65, right = width - 14, top = 23, bottom = height - 27;
     const series = [baseline, active].filter(Boolean);
     const fullRight = Math.max(...series.map(item => item.x.at(-1)));
-    const [start, end] = zoom || [Math.min(...series.map(item => item.x[0])), fullRight || 1];
+    const fullLeft = Math.min(...series.map(item => item.x[0]));
+    const [start, end] = zoom || [fullLeft, fullRight > fullLeft ? fullRight : fullLeft + 1];
     const mode = definitions[metric][2];
     const score = value => mode === "min" ? -value : mode === "abs" ? Math.abs(value) : value;
     let low = Infinity, high = -Infinity;
@@ -368,7 +397,7 @@ window.ChronoCurves = (() => {
       }
     }
     if (!Number.isFinite(low)) { zoomTo(null); return; }
-    if (metric === "gap") { low = Math.min(low, 0); high = Math.max(high, 0); }
+    if (gapSurface()) { low = Math.min(low, 0); high = Math.max(high, state.threshold || 0); }
     const padding = (high - low) * 0.07 || Math.abs(high) * 0.04 || 1;
     high += padding;
     low -= padding;
@@ -383,7 +412,7 @@ window.ChronoCurves = (() => {
     context.fillStyle = style.getPropertyValue("--muted").trim() || "#52697a";
     context.fillText(`${label()} (${unit()})`, 3, 13, width - 96);
     context.textAlign = "right";
-    context.fillText(profile() ? "参考弧长 (mm)" : "仿真时间 (s)", right, 13);
+    context.fillText(profile() ? "参考弧长 (mm)" : stepCurve() ? "检测时刻 (s)" : "仿真时间 (s)", right, 13);
     for (const value of ticksBetween(low, high, 5)) {
       line(context, left, y(value), right, y(value), css("grid"));
       context.fillText(compact(value, 6), left - 7, y(value) + 4, left - 10);
@@ -395,11 +424,18 @@ window.ChronoCurves = (() => {
       context.fillText(compact(value, 6), Math.min(x(value), width - 24), bottom + 17, 45);
     }
     if (low < 0 && high > 0) {
-      if (metric === "gap") {
+      if (gapSurface()) {
         context.fillStyle = "#fff2ef";
         context.fillRect(left, y(0), right - left, bottom - y(0));
+        if (state.threshold > 0) {
+          context.fillStyle = "#fff4d6";
+          context.fillRect(left, y(state.threshold), right - left, y(0) - y(state.threshold));
+          context.setLineDash([3,3]);
+          line(context, left, y(state.threshold), right, y(state.threshold), "#a3660c");
+          context.setLineDash([]);
+        }
       }
-      line(context, left, y(0), right, y(0), metric === "gap" ? "#c5604b" : "#a9bdcc");
+      line(context, left, y(0), right, y(0), gapSurface() ? "#c5604b" : "#a9bdcc");
     }
     context.save();
     context.beginPath();
@@ -408,16 +444,23 @@ window.ChronoCurves = (() => {
     for (const item of series) {
       const [first, stop] = bounds(item, start, end);
       const isBase = item === baseline;
-      context.strokeStyle = isBase ? scales.base : scales.main;
+      const stroke = isBase ? scales.base : scales.main;
+      context.strokeStyle = stroke;
       context.lineWidth = isBase ? 1.5 : 1.7;
       context.lineJoin = "round";
       context.setLineDash(isBase ? [6, 4] : []);
       context.beginPath();
+      const isolated = [];
+      const startsAt = row => !row || row === item.x.length || (metric === "fixture_gap" && item.index[row] !== item.index[row-1] + 1);
       for (let row = Math.max(0, first - 1); row < Math.min(stop + 1, item.x.length); row++) {
-        context.lineTo(x(item.x[row]), y(item.y[row]));
+        if (startsAt(row)) {
+          context.moveTo(x(item.x[row]), y(item.y[row]));
+          if (startsAt(row + 1)) isolated.push(row);
+        } else context.lineTo(x(item.x[row]), y(item.y[row]));
       }
       context.stroke();
-      if (item.x.length === 1) dot(context, x(item.x[0]), y(item.y[0]), context.strokeStyle, 4);
+      context.setLineDash([]);
+      for (const row of isolated) dot(context, x(item.x[row]), y(item.y[row]), stroke, 4);
     }
     context.restore();
     const indicator = find(".curve-peak");
@@ -426,7 +469,7 @@ window.ChronoCurves = (() => {
       const point = sample(active, peak);
       const where = profile() ? `距 ${state.segment.from} ${compact(point.arc_mm, 2)} mm` : `第 ${point.cycle} 轮 F${compact(point.frame)}`;
       const kind = { min: "最小", max: "最大", abs: "绝对值峰值" }[mode];
-      indicator.textContent = `${zoom ? "区间" : ""}${kind} ${compact(point.value)} ${unit()} · ${where}`;
+      indicator.textContent = `${zoom ? "区间" : ""}${kind} ${compact(point.value)} ${unit()} · ${where}${stepCurve() ? " · " + stepName(point) : ""}`;
       dot(context, x(active.x[peak]), y(point.value), scales.main, 4.5);
     }
     guide.setAttribute("aria-label", `${state.segment?.name || state.span} ${label()}，${profile() ? "沿参考弧长" : "随时间"}变化，${peak === null ? "当前区间没有采样点" : indicator.textContent}`);
@@ -440,13 +483,19 @@ window.ChronoCurves = (() => {
     context.clearRect(0, 0, width, height);
     const current = currentPose().time_s;
     if (!profile() && focusPoint?.index === state.index) {
-      selection = { series: active, row: nearest(active, focusPoint.time_s) };
+      selection = { series: active, row: focusPoint.step ?? nearest(active, focusPoint.time_s) };
       focusPoint = null;
     }
     if (!profile() && current >= start && current <= end) {
       line(context, x(current), top, x(current), bottom, scales.cursor, 1.5);
     }
     const focus = hover || selection || { series: active, row: profile() ? peak ?? 0 : nearest(active, current) };
+    if (metric === "fixture_gap" && !hover && !selection && active.index[focus.row] !== state.index && !drag) {
+      find(".curve-data span").textContent = `第 ${currentPose().cycle} 轮 F${currentPose().frame}`;
+      find(".curve-data strong").textContent = "当前帧无有效夹具净空";
+      find(".curve-base-value").hidden = true;
+      return;
+    }
     const sampleX = focus.series.x[focus.row];
     const point = sample(focus.series, focus.row);
     const inRange = sampleX >= start && sampleX <= end;
@@ -457,7 +506,7 @@ window.ChronoCurves = (() => {
     }
     const location = `第 ${point.cycle} 轮 F${compact(point.frame)}`;
     const detail = profile() ? `距 ${state.segment.from} ${compact(point.arc_mm, 2)} mm · 单元 ${point.element} η=${point.eta}`
-      : `${compact(point.time_s)} s`;
+      : `${stepCurve() ? stepName(point) + " · " : ""}${compact(point.time_s, 7)} s`;
     const saved = focus.series.analysis.frames[point.index];
     const replay = point.frame === saved.frame ? "" : ` → 回放 F${saved.frame}`;
     find(".curve-data span").textContent = `${point.isBase ? "基准 · " : ""}${location}${replay} · ${detail}`;
@@ -468,7 +517,7 @@ window.ChronoCurves = (() => {
         element.textContent = `${prefix} —`;
         continue;
       }
-      const row = item === focus.series ? focus.row : nearest(item, sampleX);
+      const row = item === focus.series || (stepCurve() && sampleX === 0) ? focus.row : nearest(item, sampleX);
       const offset = Math.abs(item.x[row] - sampleX) > 1e-8 ? ` @ ${compact(item.x[row])} ${profile() ? "mm" : "s"}` : "";
       element.textContent = `${prefix} ${compact(item.y[row])} ${unit()}${offset}`;
       if (item.x[row] >= start && item.x[row] <= end) {

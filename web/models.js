@@ -80,7 +80,7 @@ window.ChronoModels = (() => {
   const mismatch = () => pathOf(path()) !== pathOf(directory);
   const trialEnd = () => Math.min(model.motion.start_frame + 4, model.motion.end_frame);
   let model, directory = "", info, chosen, previewPath, pending = 0;
-  let list = [], overrides = {}, operation = "", busy = false;
+  let list = [], overrides = {}, bindings = {}, operation = "", busy = false;
 
   function setup() {
     get("model-mode").replaceChildren(...[...field("mode").options].map(item => item.cloneNode(true)));
@@ -143,7 +143,7 @@ window.ChronoModels = (() => {
     get("model-create-help").hidden = action !== "new";
     get("model-import-source").hidden = copy;
     get("model-import-submit").textContent = copy ? "保存副本并切换" : "导入并切换";
-    get("model-import-hint").textContent = copy ? "复制当前模型和运动，保留待算的自由长度、材料和夹点约束。" :
+    get("model-import-hint").textContent = copy ? "复制当前模型和运动，保留待算的自由长度、材料、夹点约束和夹具设置。" :
       "将完整导出包复制到本机模型库，原始文件保持不变。";
     message("model-import-status", "");
     dialog.showModal();
@@ -180,13 +180,13 @@ window.ChronoModels = (() => {
 
   function setBusy(value) {
     busy = value;
-    for (const button of document.querySelectorAll("[data-model-action], #model-close, #model-import-submit, #model-restore, #edit-run")) button.disabled = value;
+    for (const button of document.querySelectorAll("[data-model-action], #model-close, #model-import-submit, #model-restore")) button.disabled = value;
     for (const picker of pickers) picker.disabled = value || !model;
     updateStart();
     if (page === "batch") updateBatch();
   }
 
-  async function loadRun(run) {
+  async function loadRun(run, refinements) {
     if (!run?.params || busy) return;
     const revision = modelRevision;
     setBusy(true);
@@ -195,9 +195,15 @@ window.ChronoModels = (() => {
       const checked = await request(`/api/runs/${encodeURIComponent(run.id)}/draft`);
       if (selected?.id !== run.id) return;
       message("action-message", "");
-      if (modelRevision !== revision) return;
-      const note = checked.archived ? "原输入已移动或变更。已从历史快照载入，请保留该算例直至复算结束。" : "已核对输入并载入所选参数。";
-      replaceDraft({ ...run.params, input_dir: checked.input_dir }, note, run.model, checked);
+      if (modelRevision !== revision || page !== "single") return;
+      const params = { ...run.params, ...run.requested, input_dir: checked.input_dir };
+      if (refinements) params.refinements = refinements;
+      let note = refinements ? `待算积分细分已从 ${run.params.refinements} 加密至 ${refinements}，原记录保留，尚未提交。` : "已核对输入并载入所选参数。";
+      if (!refinements && run.requested && (run.requested.refinements !== run.params.refinements || run.requested.elements !== run.params.elements)) {
+        note += ` 已恢复自动加密前的设置，${params.elements} 单元，积分细分 ${params.refinements}。`;
+      }
+      if (checked.archived) note += "原输入已移动或变更。已从历史快照载入，请保留该算例直至复算结束。";
+      replaceDraft(params, note, run.model, checked, refinements ? "refinements" : null);
     } catch (error) {
       if (selected?.id === run.id) message("action-message", error.message, true);
     } finally { setBusy(false); }
@@ -213,12 +219,12 @@ window.ChronoModels = (() => {
       if (pending !== token) return;
       const next = result.model;
       if (!next?.cables?.length) throw new Error("未取得模型清单，请重启求解界面。");
-      const params = restore ? { ...settingsSnapshot(), lengths: {}, materials: {}, constraints: {} } : {
+      const params = restore ? { ...settingsSnapshot(), lengths: {}, materials: {}, constraints: {}, fixture_bindings: {} } : {
         until: next.motion.end_frame, cycles: 1,
         contact: Boolean(next.parts?.length), clearance: config.blender_available,
       };
       params.input_dir = result.folder;
-      replaceDraft(params, restore ? "已恢复导出模型的长度、材料和夹点约束。" : `已切换到 ${next.name}。`, next, result);
+      replaceDraft(params, restore ? "已恢复导出模型的长度、材料、夹点约束和夹具设置。" : `已切换到 ${next.name}。`, next, result);
       message("model-status", "");
       return result;
     } catch (error) {
@@ -251,6 +257,10 @@ window.ChronoModels = (() => {
     info = checked;
     inputs.clear();
     overrides = Object.fromEntries(model.anchors.map(point => [point.id, params.constraints?.[point.id] || point.constraint]));
+    bindings = Object.fromEntries(model.fixtures.map(item => {
+      const source = Object.hasOwn(params.fixture_bindings || {}, item.name) ? params.fixture_bindings[item.name] : item;
+      return [item.name, { anchor_id: source.anchor_id || null, exclusion_mm: source.anchor_id ? source.exclusion_mm : 0 }];
+    }));
     const lengths = get("length-fields");
     lengths.replaceChildren();
     for (const span of flexible(model)) {
@@ -318,7 +328,12 @@ window.ChronoModels = (() => {
     const lengths = Object.fromEntries(flexible(model).map(span => [span.id, read(lengthKey(span.id))]));
     const materials = Object.fromEntries(model.cables.map(cable => [cable.id, Object.fromEntries(
       Object.keys(materialKeys).map(key => [key, read(materialKey(cable.id, key))]))]));
-    return { model_id: model.id, expected_digest: expectedDigest(), lengths, materials, constraints: { ...overrides } };
+    if (validate) {
+      const invalid = model.fixtures.find(item => !Number.isFinite(bindings[item.name].exclusion_mm) || bindings[item.name].exclusion_mm < 0);
+      if (invalid) throw new Error(`请在「模型与夹点」为夹具「${invalid.name}」填写非负的安装排除长度。`);
+    }
+    return { model_id: model.id, expected_digest: expectedDigest(), lengths, materials, constraints: { ...overrides },
+      fixture_bindings: structuredClone(bindings) };
   }
 
   function buildTree() {
@@ -334,7 +349,7 @@ window.ChronoModels = (() => {
       button.dataset.object = kind;
       button.dataset.id = item.id;
       if (kind === "span") button.style.setProperty("--line-color", color(model, item.id));
-      const name = displayNames(model)[`${kind}s`].get(item.id);
+      const name = displayNames(model)[`${kind}s`]?.get(item.id) || item.name;
       button.append(element("span", name), element("small", label));
       button.title = name;
       button.onclick = () => choose(kind, item.id, true);
@@ -354,13 +369,69 @@ window.ChronoModels = (() => {
       anchors.append(object("anchor", point, sliding ? "穿线导向" : constraints[overrides[point.id]]));
     }
     tree.append(anchors);
-    for (const [label, items] of [["结构件", model.parts || []], ["夹具", model.fixtures || []]]) {
+    for (const [kind, label, items] of [["part", "结构件", model.parts], ["fixture", "夹具", model.fixtures]]) {
       if (!items.length) continue;
       const group = element("details");
       group.append(element("summary", `${label} · ${items.length}`));
-      for (const part of items) group.append(element("p", part.name, "hint"));
+      for (const part of items) group.append(object(kind, { id:part.name, name:part.name }, kind === "fixture" ? fixtureLabel(part.name) : "结构"));
       tree.append(group);
     }
+  }
+
+  function linkedSpans(id) {
+    return flexible(model).filter(span => span.from === id || span.to === id || span.guides.includes(id));
+  }
+
+  function fixtureLabel(name) {
+    const binding = bindings[name];
+    if (!binding.anchor_id) return "未关联";
+    if (!Number.isFinite(binding.exclusion_mm) || binding.exclusion_mm < 0) return "请核对";
+    if (overrides[binding.anchor_id] === "free" || !binding.exclusion_mm || !linkedSpans(binding.anchor_id).length) return "不排除";
+    return `${binding.exclusion_mm} mm`;
+  }
+
+  function editFixture(name) {
+    const binding = bindings[name];
+    const select = element("select");
+    select.replaceChildren(new Option("未关联", ""), ...model.anchors.map(point => new Option(anchorName(model, point.id), point.id)));
+    select.value = binding.anchor_id || "";
+    const owner = element("label", null, "field");
+    owner.append(element("span", "所属夹点"), select);
+    const input = element("input");
+    input.type = "number";
+    input.min = 0;
+    input.step = "any";
+    input.required = true;
+    input.value = binding.exclusion_mm ?? "";
+    const length = element("label", null, "field");
+    length.append(element("span", "安装排除 mm"), input);
+    const hint = element("p", null, "hint");
+    const explain = () => {
+      const id = binding.anchor_id;
+      const linked = linkedSpans(id);
+      input.disabled = !id;
+      const invalid = !input.disabled && !input.validity.valid;
+      input.setAttribute("aria-invalid", String(invalid));
+      const detail = !id ? "未关联夹点，检查整个夹具。" : invalid ? "请填写非负长度。" :
+        overrides[id] === "free" || !linked.length ? "自由端或仅连固定段的夹点不排除安装区。" :
+        !binding.exclusion_mm ? "排除长度为 0，检查整个夹具。" :
+        `${linked.map(span => spanName(model, span.id)).join("、")} 沿线${linked.some(span => span.guides.includes(id)) ? "两侧各" : ""}排除 ${binding.exclusion_mm} mm。`;
+      hint.textContent = `${detail} 仅影响该夹具的净空与接触，随动关系由 Blender 定义。`;
+      for (const button of get("model-tree").querySelectorAll('[data-object="fixture"]')) {
+        if (button.dataset.id === name) button.querySelector("small").textContent = fixtureLabel(name);
+      }
+    };
+    const changed = () => {
+      binding.anchor_id = select.value || null;
+      if (!binding.anchor_id) input.value = "0";
+      binding.exclusion_mm = Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : null;
+      explain();
+      ChronoPreview.mounts(bindings, overrides);
+      form.dispatchEvent(new Event("input"));
+    };
+    input.oninput = select.onchange = changed;
+    explain();
+    inspector.append(element("h3", name), owner, length, hint);
   }
 
   function linkedInput(key, title) {
@@ -408,6 +479,10 @@ window.ChronoModels = (() => {
       overrides[id] = control.value;
       explain();
       document.querySelector('#model-tree [aria-pressed="true"] small').textContent = constraints[control.value];
+      for (const button of get("model-tree").querySelectorAll('[data-object="fixture"]')) {
+        button.querySelector("small").textContent = fixtureLabel(button.dataset.id);
+      }
+      ChronoPreview.mounts(bindings, overrides);
       form.dispatchEvent(new Event("input"));
     };
     inspector.append(element("h3", anchorName(model, id)), element("p", `${id} · 顶点 ${point.vertex} · 切向轴 ${point.axis}`, "hint"), label, hint,
@@ -428,6 +503,8 @@ window.ChronoModels = (() => {
     }
     inspector.replaceChildren();
     if (kind === "anchor") editAnchor(id);
+    else if (kind === "fixture") editFixture(id);
+    else if (kind === "part") inspector.append(element("h3", id), element("p", "结构件随导出运动移动。在「仿真分析」中开启结构接触或净空检查。", "hint"));
     else {
       const span = kind === "span" && line(model, id);
       const cable = span ? owner(model, id) : model.cables.find(item => item.id === id);
@@ -475,6 +552,7 @@ window.ChronoModels = (() => {
       ChronoPreview.clear();
       void ChronoPreview.update({ id: key, preview: options, model });
     }
+    ChronoPreview.mounts(bindings, overrides);
     ChronoPreview.selectObject(chosen, false);
     ChronoPreview.diameters(values().materials);
     ChronoPreview.resize();
@@ -495,6 +573,13 @@ window.ChronoModels = (() => {
     }
     for (const point of after.anchors) add(anchorName(after, point.id), constraints[left.constraints?.[point.id] || before.anchors.find(item => item.id === point.id)?.constraint],
       constraints[right.constraints?.[point.id] || point.constraint]);
+    const mount = (params, source, name) => {
+      const item = Object.hasOwn(params.fixture_bindings || {}, name) ? params.fixture_bindings[name] : source.fixtures.find(part => part.name === name);
+      if (!item) return "无此夹具";
+      return item.anchor_id ? `${anchorName(source, item.anchor_id)} / ${item.exclusion_mm ?? "未填"} mm` : "未关联";
+    };
+    const fixtures = new Set([...before.fixtures, ...after.fixtures].map(item => item.name));
+    for (const name of fixtures) add(name, mount(left, before, name), mount(right, after, name));
     return rows;
   }
 

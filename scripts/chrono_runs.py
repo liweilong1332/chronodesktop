@@ -22,7 +22,9 @@ from zlib import error as ZlibError
 
 from view_chrono_vsg import CHRONO_INSTALL, Playback, np
 from chrono_contact import BVH_MARGIN
+from chrono_convergence import compare_steps
 from chrono_exports import parse_section_eta
+from chrono_quality import assess_result, mesh_elements, step_status
 from chrono_topology import (MATERIAL, configured_model, display_names, flexible,
                              index_by_id, load_model, result_model, spans, validate)
 
@@ -33,9 +35,13 @@ DEFAULTS = {
     'solver': 'LU', 'refinements': 2, 'until': None, 'contact': True,
     'gravity': False, 'gravity_x_m_s2': 0., 'gravity_y_m_s2': 0., 'gravity_z_m_s2': -9.80665,
     'contact_kn': 300., 'contact_gn': .025, 'contact_mu': 0., 'contact_kt': 300., 'contact_gt': 0.,
+    'fixture_bindings': {}, 'fixture_contact': False, 'fixture_kn': 300., 'fixture_gn': .025,
+    'fixture_mu': 0., 'fixture_kt': 300., 'fixture_gt': 0., 'safety_gap_mm': 0.,
     'diameter_mm': 8., 'young_mpa': .8,
     'poisson': .4, 'density': 1500., 'rayleigh_alpha': .12, 'rayleigh_beta': .003,
     'max_iters': 32, 'replay_divisions': 4, 'clearance': True,
+    'verify_steps': False, 'max_doublings': 2, 'tolerance_pct': 5., 'tolerance_mm': .1,
+    'penetration_limit_mm': .5, 'auto_mesh': False,
     'output_nodes': False, 'node_output_every': 4,
     'output_sections': False, 'section_output_every': 4, 'section_eta': '-1,0,1',
     'output_mesh': False, 'mesh_frame_every': 1,
@@ -45,20 +51,25 @@ NUMERIC_OPTIONS = {
     'gravity_x_m_s2': '重力 X 分量', 'gravity_y_m_s2': '重力 Y 分量', 'gravity_z_m_s2': '重力 Z 分量',
     'contact_kn': '接触法向刚度', 'contact_gn': '接触法向阻尼', 'contact_mu': '摩擦系数',
     'contact_kt': '接触切向刚度', 'contact_gt': '接触切向阻尼', 'diameter_mm': '线缆外径',
+    'fixture_kn': '夹具法向刚度', 'fixture_gn': '夹具法向阻尼', 'fixture_mu': '夹具滑动摩擦系数',
+    'fixture_kt': '夹具切向刚度', 'fixture_gt': '夹具切向阻尼', 'safety_gap_mm': '安全间隙',
     'young_mpa': '弹性模量', 'poisson': '泊松比', 'density': '密度',
     'rayleigh_alpha': '瑞利阻尼 α', 'rayleigh_beta': '瑞利阻尼 β',
     'max_iters': '最大迭代次数', 'replay_divisions': '回放梁单元细分数',
     'node_output_every': '节点输出步距', 'section_output_every': '截面输出步距',
     'mesh_frame_every': '网格输出帧距',
+    'max_doublings': '最多加密次数', 'tolerance_pct': '力与曲率相对容差',
+    'tolerance_mm': '位置和距离容差', 'penetration_limit_mm': '穿透报警阈值',
 }
 GRAVITY_COMPONENTS = ('gravity_x_m_s2', 'gravity_y_m_s2', 'gravity_z_m_s2')
 SOLVER_OPTIONS = (
     'elements', 'cycles', 'solver', 'refinements', 'until',
     'rayleigh_alpha', 'rayleigh_beta', 'max_iters', 'replay_divisions',
 )
-INTEGER_MINIMUMS = {'elements': 4, 'cycles': 1, 'refinements': 1, 'max_iters': 1, 'replay_divisions': 1,
+INTEGER_MINIMUMS = {'elements': 4, 'cycles': 1, 'refinements': 1, 'max_iters': 1, 'replay_divisions': 1, 'max_doublings': 1,
                     'node_output_every': 1, 'section_output_every': 1, 'mesh_frame_every': 1}
-NONNEGATIVE_OPTIONS = ('contact_gn', 'contact_mu', 'contact_kt', 'contact_gt', 'rayleigh_alpha', 'rayleigh_beta')
+NONNEGATIVE_OPTIONS = ('contact_gn', 'contact_mu', 'contact_kt', 'contact_gt', 'rayleigh_alpha', 'rayleigh_beta',
+                       'fixture_gn', 'fixture_mu', 'fixture_kt', 'fixture_gt', 'safety_gap_mm', 'penetration_limit_mm')
 INPUT_FILES = ('kinematics.npz', 'rigid_meshes.npz', 'fixture_meshes.npz')
 MODEL_FILES = (*INPUT_FILES, 'model.json')
 SOURCE_TOLERANCE = 1.e-9  # The solver uses this frame tolerance for the end of the first cycle.
@@ -80,6 +91,10 @@ class Cancelled(Exception):
     """The user stopped the current run before it reached a terminal state."""
 
 
+class IntegrationError(RuntimeError):
+    """A smaller time step may resolve HHT or sliding guide tracking failure."""
+
+
 @dataclass
 class Run:
     folder: Path
@@ -91,7 +106,10 @@ class Run:
         return self.folder / 'inputs'
 
     def snapshot(self, *, include_logs=True):
-        state = deepcopy(self.state)
+        state = self.state.copy()
+        if not include_logs and 'quality' in state:
+            state['quality'] = {key: state['quality'][key] for key in ('time_status', 'warning_count')}
+        state = deepcopy(state)
         if include_logs:
             state['logs'] = list(self.logs)
         return state
@@ -113,7 +131,7 @@ def normalized_parameters(raw):
     params = deepcopy(DEFAULTS | raw)
     if params['mode'] not in ('independent', 'coupled'):
         raise ValueError('请选择独立求解或联合求解。')
-    for key in ('lengths', 'materials', 'constraints'):
+    for key in ('lengths', 'materials', 'constraints', 'fixture_bindings'):
         if not isinstance(params[key], dict):
             raise ValueError(f'{key} 应为按 ID 记录的模型参数。')
     for key in ('name', 'input_dir', 'model_id', 'expected_digest'):
@@ -124,7 +142,8 @@ def normalized_parameters(raw):
         raise ValueError('算例名称应为单行文本。')
     if params['solver'] not in ('LU', 'QR'):
         raise ValueError('求解器应为 LU 或 QR。')
-    for key in ('contact', 'clearance', 'gravity', 'output_nodes', 'output_sections', 'output_mesh'):
+    for key in ('contact', 'fixture_contact', 'clearance', 'gravity', 'output_nodes', 'output_sections', 'output_mesh',
+                'verify_steps', 'auto_mesh'):
         if type(params[key]) is not bool:
             raise ValueError(f'{key} 应为开关值。')
     for key, label in NUMERIC_OPTIONS.items():
@@ -161,13 +180,19 @@ def normalized_parameters(raw):
         elif key not in GRAVITY_COMPONENTS and value <= 0:
             raise ValueError(f'{label}应大于 0。')
         params[key] = value
+    if params['max_doublings'] > 4 or params['tolerance_pct'] > 100:
+        raise ValueError('最多加密 1 至 4 次，相对容差须大于 0 且不超过 100%。')
+    if params['verify_steps'] and params['refinements'] * 2**params['max_doublings'] > MAX_ITERATION:
+        raise ValueError('自动加密后的积分细分超出 32 位整数范围。')
     stations = parse_section_eta(params['section_eta'])
     params['section_eta'] = ','.join(str(int(eta)) if eta.is_integer() else str(eta) for eta in stations)
-    if params['contact'] and params['diameter_mm'] / 2000 <= BVH_MARGIN:
-        raise ValueError(f'启用结构接触时，线缆外径需大于 {BVH_MARGIN * 2000:g} mm，以保留正的接触球半径。')
+    if (params['contact'] or params['fixture_contact']) and params['diameter_mm'] / 2000 <= BVH_MARGIN:
+        raise ValueError(f'启用结构或夹具接触时，线缆外径需大于 {BVH_MARGIN * 2000:g} mm，以保留正的接触球半径。')
     if ((params['contact'] or params['mode'] == 'coupled') and params['contact_mu'] > 0
             and params['contact_kt'] == params['contact_gt'] == 0):
         raise ValueError('启用滑动摩擦时，切向刚度和切向阻尼至少有一项须大于 0。')
+    if params['fixture_contact'] and params['fixture_mu'] > 0 and params['fixture_kt'] == params['fixture_gt'] == 0:
+        raise ValueError('启用夹具滑动摩擦时，切向刚度和切向阻尼至少有一项须大于 0。')
     return params
 
 
@@ -272,11 +297,15 @@ def validate_source_timeline(path, params, model=None):
     last = np.searchsorted(frames, params['until'] + SOURCE_TOLERANCE, side='right')
     samples = int(last) + repeats * (len(frames) - continuation)
     replay_samples = int(integer_frames[:last].sum()) + repeats * int(integer_frames[continuation:].sum())
-    ticks = (samples - 1) * params['refinements'] + 1
+    refinements = params['refinements'] * (2**params['max_doublings'] if params.get('verify_steps') else 1)
+    ticks = (samples - 1) * refinements + 1
     # Per tick: 3 scalar arrays and 2 ends with 3 position and 4 quaternion values.
     # Reconstructed centerlines are also retained for every replay frame until writing.
     bytes_per_float = np.dtype(np.float64).itemsize
-    trajectory_bytes = ticks * (3 + 2 * (3 + 4)) * bytes_per_float
+    contacts = 4 * bool(params['contact'] and model['parts']) + 5 * bool(params.get('fixture_contact') and model['fixtures'])
+    if params.get('mode') == 'coupled' and len(flexible(model)) > 1:
+        contacts += 4
+    trajectory_bytes = ticks * (3 + 2 * (3 + 4) + contacts) * bytes_per_float
     centerline_bytes = replay_samples * (params['elements'] * params['replay_divisions'] + 1) * 3 * bytes_per_float
     parallel = len(flexible(model)) if params.get('mode') == 'coupled' else 1
     if parallel * (trajectory_bytes + centerline_bytes) > available_commit_bytes():
@@ -377,6 +406,10 @@ def summarize_span(path, clearance):
             'min_axial_force_n': float(values[:, names.index('min_axial_force_N')].min()),
             'min_structure_gap_mm': None,
             'interference_frames': None,
+            'structure_warning_frames': None,
+            'min_fixture_gap_mm': None,
+            'fixture_interference_frames': None,
+            'fixture_warning_frames': None,
         }
         if clearance:
             prefix = path.parent / 'clearance' / path.stem
@@ -386,10 +419,13 @@ def summarize_span(path, clearance):
             summary = report['summary']['all']
             if report['source_run'] != path.name or summary['samples'] != len(replay_frames):
                 raise ValueError(f'{prefix.name} 的净空检查与求解结果不一致。')
-            if summary['structure_gap_mm'] is not None:
-                metrics['min_structure_gap_mm'] = float(summary['structure_gap_mm']['structure_gap_mm'])
-                metrics['interference_frames'] = int(summary['structure_interference']['count'])
-        if not isfinite(metrics['length_mm']) or (metrics['min_structure_gap_mm'] is not None and not isfinite(metrics['min_structure_gap_mm'])):
+            for kind, count_key in (('structure', 'interference_frames'), ('fixture', 'fixture_interference_frames')):
+                gap = f'{kind}_gap_mm'
+                if summary[gap] is not None:
+                    metrics[f'min_{gap}'] = float(summary[gap][gap])
+                    metrics[count_key] = int(summary[f'{kind}_interference']['count'])
+                    metrics[f'{kind}_warning_frames'] = int(summary[f'{kind}_warning']['count'])
+        if any(value is not None and not isfinite(value) for value in metrics.values()):
             raise ValueError(f'{path.name} 的参考长度或净空无效。')
         return metrics
 
@@ -576,7 +612,7 @@ class RunManager:
             metadata = dict(retry_of=state['id'], attempt=state.get('attempt', 1) + 1)
             if state.get('batch_id'):
                 metadata.update({key: state[key] for key in ('batch_id', 'batch_index', 'batch_count')})
-            entries.append((normalized_parameters(state['params']), metadata))
+            entries.append((normalized_parameters(state['params'] | state.get('requested', {})), metadata))
         source = self._source(entries[0][0])
         digest = input_digest(source)
         if any(state.get('input_digest', digest) != digest for state in states):
@@ -739,6 +775,12 @@ class RunManager:
 
     @staticmethod
     def _finish(run, status, text, metrics=None):
+        quality = run.state.get('quality')
+        if quality and status in ('failed', 'cancelled'):
+            if quality['time_status'] == 'checking':
+                quality['time_status'] = status
+            if quality['levels'][-1]['status'] == 'running':
+                quality['levels'][-1].update(status=status, error=text)
         run.persist(status=status, stage=status, message=text, metrics=metrics,
                     progress=1. if status == 'complete' else run.state['progress'],
                     replay_modes=list(REPLAY_MODES) if status == 'complete' else [])
@@ -770,10 +812,13 @@ class RunManager:
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
             )
             self._process = process
+        integration_error = None
         try:
             with process.stdout as output:
                 for line in output:
                     self._record(run, line, stage, stage_count)
+                    if line.startswith(('RuntimeError: HHT 未收敛', 'RuntimeError: 滑动导向超出可追踪区间')):
+                        integration_error = line.removeprefix('RuntimeError: ').strip()
             result = process.wait()
         finally:
             self._terminate(process)
@@ -783,6 +828,8 @@ class RunManager:
         with self._lock:
             self._check_cancelled(run)
         if result != 0:
+            if integration_error:
+                raise IntegrationError(f'{run.state["message"]}{integration_error}')
             raise RuntimeError(f'{run.state["message"]}退出代码 {result}。详情见运行日志。')
 
     def _solve_command(self, run, span=None):
@@ -803,11 +850,13 @@ class RunManager:
             command.extend(np.format_float_positional(params[key], trim='-') for key in GRAVITY_COMPONENTS)
         if params['contact'] and model['parts']:
             command.extend(('--contact-geometry', run.inputs))
-        if params['contact'] or not span:
-            command.extend(('--contact-kn', params['contact_kn'], '--contact-gn', params['contact_gn']))
-            if params['contact_mu'] > 0:
-                command.extend(('--contact-mu', params['contact_mu'], '--contact-kt', params['contact_kt'],
-                                '--contact-gt', params['contact_gt']))
+        fixture = params['fixture_contact'] and model['fixtures']
+        if fixture:
+            command.extend(('--fixture-geometry', run.inputs))
+        for prefix, enabled in (('contact', params['contact'] or not span), ('fixture', fixture)):
+            if enabled:
+                for suffix in ('kn', 'gn', 'mu', 'kt', 'gt'):
+                    command.extend((f'--{prefix}-{suffix}', params[f'{prefix}_{suffix}']))
         if params['output_nodes'] or params['output_sections']:
             command.extend(('--detail-dir', run.folder / 'details' / (span or '')))
         if params['output_nodes']:
@@ -817,13 +866,118 @@ class RunManager:
                             '--section-eta=' + params['section_eta']))
         return command
 
+    def _solve_level(self, run, solves, offset, stage_count, prefix):
+        model, params = run.state['model'], run.state['params']
+        names = display_names(model)['spans']
+        for index, span in enumerate(solves, start=offset):
+            title = f'正在计算 {names[span]}。' if span else f'正在联合计算 {len(flexible(model))} 段。'
+            self._stage(run, f'solve_{span.lower()}' if span else 'solve_coupled', prefix + title, index / stage_count)
+            self._execute(run, self._solve_command(run, span), index, stage_count)
+        for span in flexible(model):
+            key = span['id']
+            details = run.folder / 'details' / key
+            for option, filename in (('output_nodes', 'nodes.csv'), ('output_sections', 'elements.csv')):
+                if params[option] and not (details / filename).is_file():
+                    raise RuntimeError(f'{names[key]} 活动段的 {filename} 未生成。')
+        if not params['clearance']:
+            return {}
+        stage = offset + len(solves)
+        self._stage(run, 'pairs', prefix + '正在检查结构、夹具与线段间的净空。', stage / stage_count)
+        command = [self.blender, '--background', '--factory-startup', '--disable-autoexec',
+                   '--python-exit-code', '1', '--python', SCRIPTS / 'check_clearance.py', '--',
+                   '--run-folder', run.folder]
+        self._execute(run, command, stage, stage_count)
+        return json.loads((run.folder / 'clearance/assembly.json').read_text(encoding='utf-8'))
+
+    @staticmethod
+    def _archive_level(run, active, refinements):
+        destination = run.folder / 'verification' / f'r{refinements}'
+        destination.mkdir(parents=True)
+        copyfile(run.folder / 'model.json', destination / 'model.json')
+        level = run.state['quality']['levels'][-1]
+        manifest = dict(parent_id=run.state['id'], input_digest=run.state.get('input_digest'),
+                        params=run.state['params'], status=level['status'], error=level.get('error'))
+        outputs = [f'{span}.{ext}' for span in active for ext in ('npz', 'csv')]
+        for name in (*outputs, 'clearance', 'details'):
+            path = run.folder / name
+            if path.exists():
+                path.rename(destination / name)
+        (destination / 'run.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
+        return destination
+
+    def _solve_levels(self, run, active, solves, attempts, stage_count):
+        model, params = run.state['model'], run.state['params']
+        requested = {key: params[key] for key in ('elements', 'refinements')}
+        motion = run.inputs / 'kinematics.npz'
+        elements = mesh_elements(motion, model, params)
+        if elements != params['elements']:
+            validate_source_timeline(motion, dict(params, elements=elements), model)
+            self._record(run, f'按线径加密，每段梁单元由 {params["elements"]} 增至 {elements}。', 0, stage_count)
+        with np.load(motion, allow_pickle=False) as archive:
+            interval_ms = float(np.diff(archive['times_s'][:2])[0]) * 1000
+        levels, previous = [], None
+        quality = dict(time_status='checking' if params['verify_steps'] else 'unchecked', warning_count=0, levels=levels)
+        for index in range(attempts):
+            refinements = requested['refinements'] * 2**index
+            current = dict(params, refinements=refinements, elements=elements)
+            offset = index * (len(solves) + params['clearance'])
+            dt = interval_ms / refinements
+            level = dict(refinements=refinements, dt_ms=dt, elements=elements, status='running')
+            levels.append(level)
+            prefix = f'第 {index+1}/{attempts} 档，细分 {refinements}，步长 {dt:.6g} ms。' if attempts > 1 else ''
+            with self._lock:
+                self._check_cancelled(run)
+                run.persist(params=current, requested=requested, quality=deepcopy(quality))
+            try:
+                assembly = self._solve_level(run, solves, offset, stage_count, prefix)
+                metrics = {span: summarize_span(run.folder / f'{span}.npz', params['clearance']) for span in active}
+                assessment = assess_result(run.folder, model, current, metrics, assembly)
+                level.update(status='complete', warning_count=assessment['warning_count'],
+                             extrema=[dict(span=key, structure_mm=row['min_structure_gap_mm'], fixture_mm=row['min_fixture_gap_mm'],
+                                           penetration_mm={item['label']: item['penetration']['value']
+                                                           for item in assessment['channels'] if item['span'] == key})
+                                      for key, row in metrics.items()])
+                if previous is not None:
+                    self._stage(run, 'compare', prefix + '正在对齐时程并比较相邻步长。',
+                                (offset + len(solves) + params['clearance']) / stage_count)
+                    checks = compare_steps(previous, run.folder, model, clearance=params['clearance'],
+                                           tolerance_pct=params['tolerance_pct'], tolerance_mm=params['tolerance_mm'])
+                    level.update(checks=checks, comparison=step_status(checks))
+                    self._record(run, f'细分 {refinements//2} → {refinements}，{len(checks)} 项中 '
+                                 f'{sum(row["passed"] is False for row in checks)} 项超差，'
+                                 f'{sum(row["passed"] is None for row in checks)} 项无法比较。', offset, stage_count)
+                if index + 1 == attempts or level.get('comparison') == 'pass':
+                    if params['verify_steps']:
+                        quality['time_status'] = level.get('comparison', 'insufficient')
+                    quality.update(assessment)
+                    (run.folder / 'quality.json').write_text(json.dumps(dict(quality, requested=requested, params=current),
+                                ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
+                    with self._lock:
+                        self._check_cancelled(run)
+                        run.persist(quality=quality, pairs=assembly.get('pairs', []), fixed=assembly.get('fixed', {}))
+                    return metrics
+            except IntegrationError as error:
+                level.update(status='failed', error=str(error))
+                if index + 1 == attempts:
+                    with self._lock:
+                        run.persist(quality=dict(quality, time_status='failed' if params['verify_steps'] else 'unchecked'))
+                    raise
+                self._record(run, f'{error} 将以一半步长从初态重算全部活动段。', offset, stage_count)
+            with self._lock:
+                self._check_cancelled(run)
+                run.persist(quality=deepcopy(quality))
+            archived = self._archive_level(run, active, refinements)
+            previous = archived if level['status'] == 'complete' else None
+
     def _run_job(self, run):
         model = run.state['model']
         active = index_by_id(flexible(model))
         span_names = display_names(model)['spans']
         params = run.state['params']
         solves = [None] if params.get('mode') == 'coupled' else list(active)
-        stage_count = len(solves) + 1 + params['clearance'] + len(active) * params['output_mesh']
+        attempts = 1 + (params['max_doublings'] if params['verify_steps'] else 0)
+        mesh_stage = attempts * (len(solves) + params['clearance'])
+        stage_count = mesh_stage + 1 + len(active) * params['output_mesh']
         status, text, metrics = 'failed', '算例执行中断。', None
         try:
             self._stage(run, 'snapshot', '正在保存模型、运动与网格输入。', 0.)
@@ -840,26 +994,9 @@ class RunManager:
             reference_rows = validate_source_timeline(run.inputs / INPUT_FILES[0], params, model)
             validate_display_geometry(run.inputs, reference_rows, model)
             (run.folder / 'model.json').write_text(json.dumps(model, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
-            for index, span in enumerate(solves):
-                title = f'正在计算 {span_names[span]}。' if span else f'正在联合计算 {len(active)} 段。'
-                self._stage(run, f'solve_{span.lower()}' if span else 'solve_coupled', title, index / stage_count)
-                self._execute(run, self._solve_command(run, span), index, stage_count)
-            for span in active:
-                details = run.folder / 'details' / span
-                for option, filename in (('output_nodes', 'nodes.csv'), ('output_sections', 'elements.csv')):
-                    if params[option] and not (details / filename).is_file():
-                        raise RuntimeError(f'{span_names[span]} 活动段的 {filename} 未生成。')
-            if params['clearance']:
-                self._stage(run, 'pairs', '正在检查结构、夹具与线段间的净空。', len(solves) / stage_count)
-                command = [self.blender, '--background', '--factory-startup', '--disable-autoexec',
-                           '--python-exit-code', '1', '--python', SCRIPTS / 'check_clearance.py', '--',
-                           '--run-folder', run.folder]
-                self._execute(run, command, len(solves), stage_count)
-                checks = json.loads((run.folder / 'clearance/assembly.json').read_text(encoding='utf-8'))
-                with self._lock:
-                    run.persist(pairs=checks['pairs'], fixed=checks['fixed'])
+            metrics = self._solve_levels(run, active, solves, attempts, stage_count)
             if params['output_mesh']:
-                for index, span in enumerate(active, start=len(solves) + params['clearance']):
+                for index, span in enumerate(active, start=mesh_stage):
                     self._stage(run, f'mesh_{span.lower()}', f'正在导出 {span_names[span]} 活动段的回放网格。', index / stage_count)
                     destination = run.folder / 'mesh' / span
                     command = [PYTHON, '-B', '-X', 'utf8', '-u', SCRIPTS / 'chrono_exports.py',
@@ -871,11 +1008,14 @@ class RunManager:
 
             self._stage(run, 'summary', '正在核对结果并汇总指标。', (stage_count - 1) / stage_count)
             Playback(run.folder, color='mz')
-            metrics = {span: summarize_span(run.folder / f'{span}.npz', params['clearance']) for span in active}
             status, text = 'complete', '计算完成，可以打开 Chrono 回放。'
+            quality = run.state['quality']
+            if quality['warning_count'] or quality['time_status'] in ('sensitive', 'insufficient'):
+                text = '计算完成，结果需复核。请查看求解校验和风险提示。'
         except Cancelled:
-            status, text = 'cancelled', '算例已停止。'
+            status, text, metrics = 'cancelled', '算例已停止。', None
         except Exception as error:
+            metrics = None
             text = str(error) or type(error).__name__
             line = f'{type(error).__name__}: {text}'
             try:

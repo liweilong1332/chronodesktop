@@ -4,7 +4,7 @@
 
 ## 工作台与文档
 
-除下文单列的内容外，工作台自有代码、[启动脚本](start.cmd)、[网页界面](web/)、[README](README.md) 和 [使用指南](docs/) 采用 [Apache License 2.0](LICENSE)。文档配图 [workbench.png](docs/workbench.png) 展示公开教学示例，作为文档的一部分提供。
+除下文单列的内容外，工作台自有代码、[启动脚本](start.cmd)、[网页界面](web/)、[README](README.md) 和 [使用指南](docs/) 采用 [Apache License 2.0](LICENSE)。[工作台预览](docs/workbench.png)和[夹具净空定位](docs/fixture-clearance.png)展示公开教学示例，作为文档的一部分提供。
 
 ## Blender 插件和脚本
 

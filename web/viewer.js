@@ -5,6 +5,7 @@ function createChronoViewer(root, editing = false) {
   const $ = (selector) => root.querySelector(selector);
   const all = (selector) => [...root.querySelectorAll(selector)];
   let spans = [], labels = {}, colors = {}, selectedObject, materials;
+  let bindings, constraints, focusedGap, sections = [];
   const layersId = editing ? "preview-layers" : "cv-layers";
   const columns = { fx: 0, mz: 5 };
   const key = (cycle, frame) => `${cycle}/${frame}`;
@@ -22,6 +23,7 @@ function createChronoViewer(root, editing = false) {
     </div>
     <div class="cv-stage">
       <div class="cv-viewport" role="img" aria-label="Chrono 线缆及结构三维回放"></div>
+      <svg class="cv-mounts" aria-hidden="true"></svg>
       <div class="cv-axes" aria-hidden="true"><svg width="66" height="66" viewBox="-33 -33 66 66">
         ${["X","Y","Z"].map((axis) => `<g class="cv-axis-${axis}"><line stroke="currentColor" stroke-width="1.6"/><text dominant-baseline="central" text-anchor="middle" fill="currentColor">${axis}</text></g>`).join("")}
       </svg></div>
@@ -32,6 +34,8 @@ function createChronoViewer(root, editing = false) {
         <label class="cv-style">结构<select aria-label="结构显示方式"><option value="solid">实体</option><option value="alpha" selected>半透明</option><option value="off">仅线缆</option></select></label>
         <label><input type="checkbox" data-check="points" ${editing ? "checked" : ""}>显示夹点</label>
         <label><input type="checkbox" data-check="gaps" checked>结构净空标记</label>
+        <label><input type="checkbox" data-check="fixture-gaps" checked>夹具净空标记</label>
+        <label><input type="checkbox" data-check="mounts">安装排除区</label>
         <label><input type="checkbox" data-check="initial">叠加初始线形</label>
         <label><input type="checkbox" data-check="base">叠加基准线形 · 同轮同帧</label>
         <button type="button" data-action="show-all">显示全部结构</button>
@@ -54,12 +58,19 @@ function createChronoViewer(root, editing = false) {
   const baseCheck = $('[data-check="base"]');
   const initialCheck = $('[data-check="initial"]');
   const gapCheck = $('[data-check="gaps"]');
+  const fixtureCheck = $('[data-check="fixture-gaps"]');
+  const mountCheck = $('[data-check="mounts"]');
+  const mountLayer = $(".cv-mounts");
+  const surfaces = {
+    structure: { label:"结构", kind:"part", key:"clearance", check:gapCheck },
+    fixture: { label:"夹具", kind:"fixture", key:"fixture_clearance", check:fixtureCheck },
+  };
   const inspection = $(".cv-inspect");
   const overlayStatus = $(".cv-overlay-status");
   const legend = $(".cv-legend");
   const message = $(".cv-message");
   const pointCheck = $('[data-check="points"]');
-  if (editing) for (const control of [gapCheck, baseCheck, initialCheck]) control.closest("label").hidden = true;
+  if (editing) for (const control of [gapCheck, fixtureCheck, baseCheck, initialCheck]) control.closest("label").hidden = true;
   const markers = new Map();
   const anchors = new Map();
   const movingEnds = new Map();
@@ -141,17 +152,24 @@ function createChronoViewer(root, editing = false) {
     markers.clear();
     gapButtons = [];
     $(".cv-gaps").replaceChildren();
-    for (const id of views) {
+    mountCheck.disabled = !model.fixtures.length;
+    for (const id of views) for (const surface of Object.keys(surfaces)) {
       const marker = document.createElement("span");
       marker.className = "cv-pin";
       marker.dataset.pin = id;
+      marker.dataset.surface = surface;
       marker.hidden = true;
-      markers.set(id, marker);
+      marker.measure = document.createElement("span");
+      marker.measure.className = "cv-measure";
+      marker.append(marker.measure);
+      markers.set(`${surface}/${id}`, marker);
       layer.append(marker);
       const button = document.createElement("button");
       button.type = "button";
       button.dataset.gap = id;
+      button.dataset.surface = surface;
       button.hidden = true;
+      button.innerHTML = '<span class="cv-reading"></span><span class="cv-part"></span><small></small>';
       $(".cv-gaps").append(button);
       gapButtons.push(button);
     }
@@ -298,11 +316,19 @@ function createChronoViewer(root, editing = false) {
       part.mesh.visible = mode.value !== "off" && part.check.checked;
       const material = part.mesh.material;
       material.transparent = transparent;
-      material.opacity = transparent ? 0.29 : 1;
       material.depthWrite = !transparent;
       material.needsUpdate = true;
     }
+    if (row >= 0) updateMarkers();
     requestDraw();
+  }
+
+  function revealPart(kind, name) {
+    const part = current.parts.find(item => item.kind === kind && item.name === name);
+    if (!part || part.mesh.visible) return;
+    part.check.checked = true;
+    if (mode.value === "off") mode.value = "alpha";
+    applyLayers();
   }
 
   const sides = 10;
@@ -372,6 +398,78 @@ function createChronoViewer(root, editing = false) {
     return out.set(...[0,1,2].map(axis => values[offset+axis]*(1-fraction)+values[offset+axis+3]*fraction));
   }
 
+  function mounts(nextBindings, nextConstraints) {
+    bindings = nextBindings;
+    constraints = nextConstraints;
+    if (current && row >= 0) render();
+  }
+
+  function updateMounts() {
+    sections = [];
+    if (mountCheck.checked && !mountCheck.disabled) {
+      const model = current.model;
+      for (const fixture of model.fixtures) {
+        if (selectedObject?.kind === "fixture" && selectedObject.id !== fixture.name) continue;
+        const binding = bindings?.[fixture.name] || fixture;
+        const owner = binding.anchor_id, width = binding.exclusion_mm / 1000;
+        const constraint = constraints?.[owner] || model.anchors.find(item => item.id === owner)?.constraint;
+        if (!owner || !(width > 0) || constraint === "free") continue;
+        for (const segment of ChronoModels.flexible(model)) {
+          if (![segment.from, segment.to, ...segment.guides].includes(owner)) continue;
+          const line = current.spans[segment.id];
+          const points = Array.from({length:line.count}, (_, at) => getPoint(line, row, at, new THREE.Vector3()));
+          const arc = [0];
+          const anchor = new THREE.Vector3().fromArray(current.anchors[owner], row * 3);
+          const edge = new THREE.Line3(), projected = new THREE.Vector3();
+          let center = 0, nearest = Infinity;
+          for (let at = 1; at < points.length; at++) {
+            edge.set(points[at-1], points[at]);
+            const length = edge.distance();
+            arc.push(arc[at-1] + length);
+            if (constraint !== "sliding" || !length) continue;
+            const fraction = edge.closestPointToPointParameter(anchor, true);
+            const distance = edge.at(fraction, projected).distanceToSquared(anchor);
+            if (distance < nearest) {
+              nearest = distance;
+              center = arc[at-1] + fraction * length;
+            }
+          }
+          if (constraint !== "sliding" && owner === segment.to) center = arc.at(-1);
+          const left = Math.max(0, center - width), right = Math.min(arc.at(-1), center + width);
+          const clipped = [];
+          for (let at = 1; at < points.length; at++) {
+            const length = arc[at] - arc[at-1];
+            if (arc[at] <= left || arc[at-1] >= right || !length) continue;
+            edge.set(points[at-1], points[at]);
+            if (!clipped.length) clipped.push(edge.at(Math.max(0, (left - arc[at-1]) / length), new THREE.Vector3()));
+            clipped.push(edge.at(Math.min(1, (right - arc[at-1]) / length), new THREE.Vector3()));
+          }
+          if (clipped.length) sections.push({points:clipped, name:fixture.name, full:left === 0 && right === arc.at(-1)});
+        }
+      }
+    }
+    while (mountLayer.childElementCount > sections.length) mountLayer.lastChild.remove();
+    while (mountLayer.childElementCount < sections.length) mountLayer.append(document.createElementNS("http://www.w3.org/2000/svg", "path"));
+    mountLayer.style.display = sections.length ? "" : "none";
+  }
+
+  function drawMounts() {
+    const width = viewport.clientWidth, height = viewport.clientHeight;
+    const projected = new THREE.Vector3();
+    sections.forEach(({points, name}, index) => {
+      const path = mountLayer.children[index];
+      path.dataset.fixture = name;
+      let visible = false, shape = "";
+      for (const point of points) {
+        projected.copy(point).project(camera);
+        if (Math.abs(projected.z) > 1) { visible = false; continue; }
+        shape += `${visible ? "L" : "M"}${(1 + projected.x)*width/2} ${(1 - projected.y)*height/2}`;
+        visible = true;
+      }
+      path.setAttribute("d", shape);
+    });
+  }
+
   function sampleField(span,element,sample) {
     const start = sample < 1 ? 0 : 1;
     const index = ((row * span.elements + element)*3 + start)*6 + columns[color];
@@ -425,6 +523,18 @@ function createChronoViewer(root, editing = false) {
 
   function targetBox() {
     const box = new THREE.Box3();
+    const marker = markers.get(`${focusedGap}/${view}`);
+    if (marker?.position) {
+      box.expandByPoint(marker.position);
+      if (marker.surfacePoint) box.expandByPoint(marker.surfacePoint);
+      return box.expandByScalar(Math.max(0.0175, 7 * current.spans[view].radius));
+    }
+    const selected = editing && current.parts.find(part => part.kind === selectedObject?.kind && part.name === selectedObject.id);
+    if (selected) {
+      box.copy(selected.mesh.geometry.boundingBox).applyMatrix4(selected.mesh.matrix);
+      if (selected.kind === "fixture") for (const section of sections) for (const point of section.points) box.expandByPoint(point);
+      return box.expandByScalar(.006);
+    }
     for (const name of view === "overview" ? spans : [view]) {
       box.union(current.spans[name].box);
       for (const ghost of [current.spans[name].ghost, baseline?.spans[name]?.ghost]) {
@@ -491,6 +601,13 @@ function createChronoViewer(root, editing = false) {
     }
     if (initialCheck.checked) entries.push('<span class="cv-key cv-first">初始</span>');
     if (baseCheck.checked && baseline) entries.push('<span class="cv-key cv-base">基准</span>');
+    if (sections.length) {
+      entries.push('<span class="cv-key cv-exclusion">安装排除区</span>');
+      if (sections.some(section => section.full)) entries.push('<span class="cv-warn">排除范围覆盖整段，请核对长度</span>');
+    }
+    if (gapButtons.some(button => !button.hidden)) {
+      entries.push('<span>○ 结构 · □ 夹具 · ◇ 网格表面</span><span>净空 = 中心线至表面距离 − 线缆外半径</span>');
+    }
     const html = entries.join("");
     if (legend.dataset.last !== html) {
       legend.innerHTML = html;
@@ -544,20 +661,81 @@ function createChronoViewer(root, editing = false) {
     }
   }
 
+  function recoverSurfacePoint(entry, kind, center) {
+    if (entry.recovered !== undefined) return entry.recovered;
+    const part = current.parts.find(item => item.kind === kind && item.name === entry.part);
+    if (!part) return null;
+    const triangle = new THREE.Triangle(), vertices = part.mesh.geometry.getAttribute("position");
+    const candidate = new THREE.Vector3(), nearest = new THREE.Vector3();
+    let best = Infinity;
+    for (let index = 0; index < part.faces.length; index += 3) {
+      triangle.setFromAttributeAndIndices(vertices, part.faces[index], part.faces[index + 1], part.faces[index + 2]);
+      triangle.a.applyMatrix4(part.mesh.matrix);
+      triangle.b.applyMatrix4(part.mesh.matrix);
+      triangle.c.applyMatrix4(part.mesh.matrix);
+      triangle.closestPointToPoint(center, candidate);
+      const distance = center.distanceToSquared(candidate);
+      if (distance < best) {
+        best = distance;
+        nearest.copy(candidate);
+      }
+    }
+    entry.recovered = Number.isFinite(best) ? nearest : null;
+    return entry.recovered;
+  }
+
   function updateMarkers() {
+    const highlights = new Map();
     for (const button of gapButtons) {
       const name = button.dataset.gap;
-      const entry = current.spans[name].clearance?.[row];
-      const marker = markers.get(name);
-      const show = Boolean(entry && gapCheck.checked && (entry.hit || view===name));
+      const surface = button.dataset.surface;
+      const {check, key, label, kind} = surfaces[surface];
+      const span = current.spans[name];
+      const entry = span[key]?.[row];
+      const marker = markers.get(`${surface}/${name}`);
+      const show = Boolean(entry && check.checked && (entry.hit || entry.warning || view===name));
       button.hidden = !show;
-      marker.position = null;
+      marker.position = marker.surfacePoint = null;
+      const active = show && focusedGap === surface && view === name;
+      button.setAttribute("aria-pressed", String(active));
+      marker.classList.toggle("active", active);
       if (show) {
         button.dataset.hit = marker.dataset.hit = String(entry.hit);
+        button.dataset.warning = marker.dataset.warning = String(entry.warning);
         const gap = Math.abs(entry.gap)<0.005 && entry.gap!==0 ? number(entry.gap,2) : entry.gap.toFixed(2);
-        text(button,`${labels[name]} ${entry.hit ? "干涉" : "净空"} ${gap} mm · ${entry.part}`);
-        if (entry.point) marker.position = new THREE.Vector3(...entry.point);
+        const status = entry.hit ? "（干涉）" : entry.warning ? "（不足）" : "";
+        const reading = `${label}净空 ${gap.replace("-", "−")} mm${status}`;
+        const context = [entry.part, labels[name]].filter(Boolean).join(" · ");
+        let detail = "";
+        if (entry.point) {
+          marker.position = new THREE.Vector3(...entry.point);
+          const end = entry.surfacePoint ? new THREE.Vector3(...entry.surfacePoint) :
+            focusedGap && view === name ? recoverSurfacePoint(entry, kind, marker.position) : null;
+          const distance = 1000 * span.radius + entry.gap;
+          if (end && Math.abs(1000 * end.distanceTo(marker.position) - distance) <= 0.01) marker.surfacePoint = end;
+          if (active) {
+            detail = marker.surfacePoint ? `中心线至表面 ${number(distance)} mm − 半径 ${number(1000 * span.radius)} mm` : "未能核对表面点，仅标出中心线位置";
+            if (marker.surfacePoint && !entry.surfacePoint) detail += " · 回放补算";
+            if (entry.crossing) detail = "中心线穿越表面 · 两点重合";
+          }
+        } else detail = "该记录未保存定位坐标";
+        marker.dataset.reading = reading;
+        const [value, part, note] = button.children;
+        text(value, reading);
+        text(part, context);
+        text(note, detail);
+        note.hidden = !detail;
+        button.title = [reading, context, detail].filter(Boolean).join(" · ");
+        button.setAttribute("aria-label", button.title);
+        const id = `${kind}/${entry.part}`;
+        highlights.set(id, Math.max(highlights.get(id) || 0, entry.hit ? 3 : entry.warning ? 2 : active ? 1 : 0));
       }
+    }
+    for (const part of current.parts) {
+      const selected = part.kind === selectedObject?.kind && part.name === selectedObject.id;
+      const level = highlights.get(`${part.kind}/${part.name}`) || 0;
+      part.mesh.material.emissive.set(selected ? 0x006e87 : [0, 0x006447, 0xa65a00, 0xbe1919][level]);
+      part.mesh.material.opacity = mode.value === "alpha" ? (selected || level ? .67 : .29) : 1;
     }
   }
 
@@ -709,6 +887,7 @@ function createChronoViewer(root, editing = false) {
     drawHandle = null;
     if (!renderer || !current || row<0 || !viewport.clientWidth) return;
     renderer.render(scene,camera);
+    drawMounts();
     drawAnchors();
     for (const marker of [...markers.values(), sampleMarker]) {
       const position = marker.position?.clone().project(camera);
@@ -716,6 +895,18 @@ function createChronoViewer(root, editing = false) {
       if (marker.hidden) continue;
       marker.style.left = `${50*(position.x+1)}%`;
       marker.style.top = `${50*(1-position.y)}%`;
+      if (!marker.measure) continue;
+      const end = marker.surfacePoint?.clone().project(camera);
+      marker.measure.hidden = !end || Math.abs(end.z) > 1;
+      if (marker.measure.hidden) {
+        marker.classList.remove("cv-above");
+        continue;
+      }
+      const dx = (end.x - position.x) * viewport.clientWidth / 2;
+      const dy = (position.y - end.y) * viewport.clientHeight / 2;
+      marker.measure.style.width = `${Math.hypot(dx, dy)}px`;
+      marker.measure.style.setProperty("--angle", `${Math.atan2(dy, dx)}rad`);
+      marker.classList.toggle("cv-above", dy > 5);
     }
     const inverse = camera.quaternion.clone().invert();
     axes.forEach((group,index) => {
@@ -763,16 +954,25 @@ function createChronoViewer(root, editing = false) {
       part.mesh.matrix.fromArray(part.poses,row*16);
       part.mesh.matrixWorldNeedsUpdate=true;
     }
+    if (resetCamera && focusedGap) {
+      const {kind, key} = surfaces[focusedGap];
+      const entry = current.spans[view]?.[key]?.[row];
+      if (entry?.part) revealPart(kind, entry.part);
+    }
     for (const name of spans) updateCable(current.spans[name],name);
+    updateMounts();
+    updateMarkers();
+    if (resetCamera && focusedGap) $(".cv-gaps").scrollTop = 0;
     updateBase();
     if (resetCamera) fit(); else moveTarget();
     inspect();
-    updateMarkers();
     requestDraw();
   }
 
-  function focus(span,field,section) {
-    if (!current) { pendingFocus = [span,field,section]; return; }
+  function focus(span,field,section,surface) {
+    if (!current) { pendingFocus = [span,field,section,surface]; return; }
+    focusedGap = surface;
+    if (surface) surfaces[surface].check.checked = true;
     if (spans.includes(span) || span === "overview") view=span;
     if (!editing) selectedObject = null;
     if (["fx","mz","span"].includes(field)) color=field;
@@ -790,6 +990,9 @@ function createChronoViewer(root, editing = false) {
     mainRequest = baseRequest = current = baseline = target = pendingFocus = null;
     selectedSample = null;
     selectedObject = materials = null;
+    bindings = constraints = focusedGap = null;
+    sections = [];
+    mountLayer.replaceChildren();
     movingEnds.clear();
     baseMessage = clearanceWarning = "";
     view = "overview";
@@ -844,9 +1047,11 @@ function createChronoViewer(root, editing = false) {
         button.disabled = missing;
         button.title = missing ? "此算例未保存截面数据" : "";
       }
-      gapCheck.disabled = !spans.some(name => current.spans[name].clearance);
+      for (const {key,check} of Object.values(surfaces)) {
+        check.disabled = !spans.some(name => current.spans[name][key]);
+        check.closest("label").title = check.disabled ? "此算例未保存可用的净空标记" : "";
+      }
       clearanceWarning = spans.map(name=>current.spans[name].warning).filter(Boolean).join(" · ");
-      gapCheck.closest("label").title = gapCheck.disabled ? "此算例未保存可用的净空标记" : "";
       if (materials) diameters(materials);
       if (pendingFocus) focus(...pendingFocus); else render(true);
       pendingFocus = null;
@@ -877,6 +1082,7 @@ function createChronoViewer(root, editing = false) {
   function selectObject(selection, zoom) {
     selectedObject = selection;
     if (selection.kind === "anchor") pointCheck.checked = true;
+    if (selection.kind === "fixture" && zoom) mountCheck.checked = true;
     if (zoom && selection.kind === "span") return focus(selection.id);
     if (!current || row < 0) return;
     if (zoom && selection.kind === "anchor") {
@@ -886,7 +1092,11 @@ function createChronoViewer(root, editing = false) {
       manualCamera = true;
       controls.update();
     }
-    render(zoom && selection.kind === "cable");
+    if (zoom && ["fixture", "part"].includes(selection.kind)) {
+      revealPart(selection.kind, selection.id);
+      view = "overview";
+    }
+    render(zoom && selection.kind !== "anchor");
   }
   root.addEventListener("click",event=>{
     const button = event.target.closest("button");
@@ -902,6 +1112,11 @@ function createChronoViewer(root, editing = false) {
     if (!current) return;
     if (button.dataset.camera || button.dataset.gap) {
       const span = button.dataset.camera || button.dataset.gap;
+      if (editing && button.dataset.camera === "overview") selectedObject = null;
+      if (button.dataset.gap) {
+        root.dispatchEvent(new CustomEvent("gapchange", {detail:{span, surface:button.dataset.surface}}));
+        return;
+      }
       focus(span);
       announce(span);
     } else if (button.dataset.color) {
@@ -925,12 +1140,12 @@ function createChronoViewer(root, editing = false) {
   });
   mode.addEventListener("change",applyLayers);
   initialCheck.addEventListener("change",()=>render(true));
-  gapCheck.addEventListener("change",()=>render());
+  for (const check of [gapCheck, fixtureCheck, mountCheck]) check.addEventListener("change",()=>render());
   pointCheck.addEventListener("change", requestDraw);
   baseCheck.addEventListener("change",()=>{loadBase();if (!baseCheck.checked) fit();});
   new ResizeObserver(resize).observe(viewport);
   clear();
-  return { update, clear, focus, resize, selectObject, diameters };
+  return { update, clear, focus, resize, selectObject, diameters, mounts };
 }
 
 window.ChronoViewer = createChronoViewer(document.getElementById("viewer"));

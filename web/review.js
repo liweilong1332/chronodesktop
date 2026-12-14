@@ -2,13 +2,24 @@
 
 window.ChronoReview = (() => {
   const get = id => document.getElementById(id);
+  const surfaces = {
+    structure: { label:"结构", list:"parts", prefix:"", curve:"gap" },
+    fixture: { label:"夹具", list:"fixtures", prefix:"fixture_", curve:"fixture_gap" },
+  };
+  const gapChoices = [...document.querySelectorAll(".gap-choices button")];
+  const gapState = entry => entry?.interference ? "hit" : entry?.warning ? "warning" : entry ? "clear" : "unknown";
+  const gapStatus = entry => ({hit:"干涉", warning:"间隙不足", clear:"净空", unknown:"无有效采样"})[gapState(entry)];
+  const checked = (run, kind) => run?.model?.[surfaces[kind].list]?.length > 0;
   const metrics = [
     { key: "length_mm", name: "自由长度", unit: "mm", digits: 2 },
     { key: "min_radius_mm", name: "最小弯曲半径", unit: "mm", digits: 2, curve: "radius" },
     { key: "max_tension_n", name: "最大截面拉力", unit: "N", digits: 4, curve: "max_fx", color: "fx" },
     { key: "min_axial_force_n", name: "最小轴力", unit: "N", digits: 4, curve: "min_fx", color: "fx" },
-    { key: "min_structure_gap_mm", name: "最小采样净空", unit: "mm", digits: 2, curve: "gap", warn: value => value < 0 },
-    { key: "interference_frames", name: "结构干涉", unit: "帧", digits: 0, curve: "gap", warn: value => value > 0 },
+    ...Object.entries(surfaces).flatMap(([surface, { label, curve, prefix }]) => [
+      { key:`min_${surface}_gap_mm`, name:`最小${label}净空`, surface, curve, digits:2, unit:"mm" },
+      { key:`${prefix}interference_frames`, name:`${label}干涉`, surface, curve, digits:0, unit:"帧", event:"hit" },
+      { key:`${surface}_warning_frames`, name:`${label}间隙不足`, surface, curve, digits:0, unit:"帧", event:"warning" },
+    ]),
   ];
   const summaries = new Map();
   const range = get("seek");
@@ -25,6 +36,7 @@ window.ChronoReview = (() => {
   }
   let api, current, reference, data, baseData, selectionKey;
   let span, lines = [];
+  let surface = "structure", intervals = [];
   let index = 0;
   let animation = 0;
   let delayedJump;
@@ -68,6 +80,7 @@ window.ChronoReview = (() => {
     pause();
     if (changed) {
       data = null;
+      surface = "structure";
       index = 0;
       lines = ChronoModels.flexible(current?.model);
       const keep = lines.some(line => line.id === span);
@@ -154,6 +167,8 @@ window.ChronoReview = (() => {
     get("metrics-title").textContent = comparing ? `${segmentName(span)} 全程对比` : "全程线缆指标";
     const rows = document.createDocumentFragment();
     for (const metric of metrics) {
+      if (metric.surface && !checked(current, metric.surface) && !checked(reference, metric.surface)) continue;
+      if (metric.event === "warning" && !(current.params.safety_gap_mm > 0 || reference?.params.safety_gap_mm > 0)) continue;
       const row = document.createElement("tr");
       const title = document.createElement("th");
       title.scope = "row";
@@ -165,8 +180,9 @@ window.ChronoReview = (() => {
       const values = [];
       const ids = comparing ? [span, span] : lines.map(line => line.id);
       if (aggregate) {
-        const value = id => current.metrics[id]?.[metric.key];
-        const worst = metric.key !== "length_mm" && ids.every(id => Number.isFinite(value(id))) && ids.reduce((first, second) =>
+        const value = id => (data?.[id]?.metrics || current.metrics[id])?.[metric.key];
+        const valid = ids.filter(id => Number.isFinite(value(id)));
+        const worst = metric.key !== "length_mm" && valid.length && valid.reduce((first, second) =>
           (metric.key.startsWith("min_") ? value(first) <= value(second) : value(first) >= value(second)) ? first : second);
         ids.unshift(worst || null);
       }
@@ -176,9 +192,10 @@ window.ChronoReview = (() => {
         if (!line) { cell.textContent = "—"; continue; }
         const isBase = comparing && col === 1;
         const result = isBase ? reference : current;
-        const value = result.metrics?.[line]?.[metric.key];
+        const summary = (isBase ? baseData : data)?.[line];
+        const value = (summary?.metrics || result.metrics?.[line])?.[metric.key];
         values.push(value);
-        const point = (isBase ? baseData : data)?.[line]?.extrema?.[metric.key];
+        const point = summary?.extrema?.[metric.key];
         const label = format(value, metric.digits);
         if (point) {
           const button = document.createElement("button");
@@ -187,12 +204,17 @@ window.ChronoReview = (() => {
           button.dataset.metric = metric.key;
           button.dataset.line = line;
           button.textContent = label;
-          button.title = `${isBase ? "切换到基准并" : ""}定位${frameName(point)}`;
+          button.title = `${isBase ? "切换到基准并" : ""}定位${metric.event ? "首个区间的最小净空帧" : frameName(point)}`;
           button.setAttribute("aria-label", `${columns[col]} ${metric.name} ${label} ${metric.unit}，${button.title}`);
           button.addEventListener("click", () => jumpMetric(line, metric, isBase));
           cell.append(button);
         } else cell.textContent = label;
-        if (Number.isFinite(value) && metric.warn?.(value)) cell.className = "invalid-gap";
+        if (metric.surface && Number.isFinite(value)) {
+          const state = metric.event ? (value > 0 && metric.event) : point ? gapState(point) :
+            value < 0 ? "hit" : value < result.params.safety_gap_mm ? "warning" : "clear";
+          if (state === "hit") cell.className = "invalid-gap";
+          if (state === "warning") cell.className = "caution-gap";
+        }
         if (aggregate && !position) {
           cell.classList.add("worst");
           const owner = document.createElement("small");
@@ -222,20 +244,33 @@ window.ChronoReview = (() => {
         const button = document.createElement("button");
         button.type = "button";
         button.className = "metric-jump";
-        button.textContent = format(point.value, 4);
+        button.textContent = format(point.value, point.unit === "对" ? 0 : 4);
         button.dataset.diagnostic = item.key;
         button.title = `定位${frameName(point)}`;
         button.onclick = () => jumpMetric(span, { key:item.key, diagnostic:true }, point === base);
         cell.append(button);
       }
-      if (comparing) row.insertCell().textContent = base ? format(item.value - base.value, 4) : "—";
+      if (comparing) row.insertCell().textContent = base ? format(item.value - base.value, item.unit === "对" ? 0 : 4) : "—";
       rows.append(row);
     }
     get("metric-rows").replaceChildren(rows);
-    let hint = data ? "点数值定位。负净空表示采样干涉。" : "正在读取极值位置…";
-    if (data && !data[span].clearance) hint = data[span].warning || (current.model.parts?.length ? "无逐帧净空数据。启用净空检查后可定位干涉。" : "模型无结构件，未评定结构净空。");
+    let hint = data ? "点数值定位。最不利值只统计有读数的线段。" : "正在读取极值位置…";
+    if (data?.[span]?.diagnostics?.some(item => /^(rigid_contact|cable_contact|fixture_contact|fixture_friction)_/.test(item.key))) {
+      hint += " 接触采样采用步末帧号，除初态外，检测早一个积分步。";
+      if (data[span].step_curves?.length) hint += " 在「求解校验」点峰值可查看逐步曲线。";
+    }
+    if (data && !current.params.clearance) hint += " 本次未检查几何净空。";
+    if (data && current.params.clearance) {
+      for (const [kind, {prefix, label}] of Object.entries(surfaces)) {
+        if (!checked(current, kind)) continue;
+        const message = data[span][`${prefix}warning`];
+        if (message) hint += ` ${message}`;
+        else if (!data[span][`${prefix}clearance`]) hint += ` 当前段无有效${label}净空数据。`;
+      }
+    }
     if (reference) {
       hint += " 变化量为当前减基准。";
+      if ((current.params.safety_gap_mm || 0) !== (reference.params.safety_gap_mm || 0)) hint += " 间隙不足按各算例阈值统计。";
       if (data && baseData && (baseData.frames.length !== data.frames.length || baseData.frames.at(-1).time_s !== data.frames.at(-1).time_s)) {
         hint += " 两组运动范围不同，请核对采样范围。";
       }
@@ -275,10 +310,28 @@ window.ChronoReview = (() => {
     }));
   }
 
+  function jumpContact(channel, field) {
+    if (current?.status !== "complete" || !channel?.[field]) return;
+    const key = `step_${channel.kind}_contact_${field === "penetration" ? "penetration_mm" : "peak_N"}`;
+    const metric = {key, jumpStep:channel[field].step};
+    if (!data) delayedJump = {id:current.id, span:channel.span, metric};
+    else jumpMetric(channel.span, metric, false);
+  }
+
   function jumpMetric(line, metric, isBase) {
     if (isBase) {
       delayedJump = { id: reference.id, span: line, metric };
       api.swap();
+      return;
+    }
+    if (metric.jumpStep != null) {
+      pause();
+      if (!data?.[line]?.step_curves?.some(item => item.key === metric.key)) {
+        note("当前算例没有对应的逐积分步接触记录。");
+        return;
+      }
+      if (span !== line) setSpan(line);
+      ChronoCurves.setMetric(metric.key, metric);
       return;
     }
     const point = metric.diagnostic ? data?.[line].diagnostics?.find(item => item.key === metric.key) : data?.[line].extrema[metric.key];
@@ -289,8 +342,9 @@ window.ChronoReview = (() => {
       ChronoCurves.setMetric(metric.key, point);
       return;
     }
-    if (metric.key === "interference_frames") return jumpEvent(0);
-    seekPoint(point.index, { ...point, color: metric.color || "span", label: metric.name, unit: metric.unit });
+    if (metric.surface) selectSurface(metric.surface);
+    if (metric.event) return jumpEvent(intervals.findIndex(item => gapState(item) === metric.event));
+    seekPoint(point.index, { ...point, surface:metric.surface, color: metric.color || "span", label: metric.name, unit: metric.unit });
     ChronoCurves.setMetric(metric.curve, point);
   }
 
@@ -299,50 +353,101 @@ window.ChronoReview = (() => {
     for (const button of switcher.children) button.setAttribute("aria-pressed", String(button.dataset.span === span));
     drawMetrics();
     if (!data) return;
-    const intervals = data[span].intervals;
+    const rank = kind => {
+      const prefix = surfaces[kind].prefix;
+      const line = data[span];
+      return line[`${prefix}intervals`]?.length ? 3 : line[`${prefix}warning_intervals`]?.length ? 2 : line[`${prefix}clearance`] ? 1 : 0;
+    };
+    const other = surface === "structure" ? "fixture" : "structure";
+    selectSurface(rank(other) > rank(surface) || !checked(current, surface) ? other : surface);
+    drawFrame(index);
+  }
+
+  function selectSurface(kind) {
+    surface = kind;
+    const {label, prefix} = surfaces[surface];
+    const result = data[span];
+    intervals = [...(result[`${prefix}intervals`] || []), ...(result[`${prefix}warning_intervals`] || [])]
+      .sort((left, right) => left.start_index - right.start_index);
     get("event-nav").hidden = !intervals.length;
     const track = document.createDocumentFragment();
     const choices = intervals.map((interval, order) => {
       const bar = document.createElement("i");
-      bar.style.left = `${interval.start_index * 100 / Math.max(1, data.frames.length - 1)}%`;
-      bar.style.width = `${(interval.end_index - interval.start_index + 1) * 100 / data.frames.length}%`;
+      const steps = Math.max(1, data.frames.length - 1);
+      const start = Math.max(0, interval.start_index - .5);
+      const finish = data.frames.length === 1 ? 1 : Math.min(steps, interval.end_index + .5);
+      bar.style.left = `${start * 100 / steps}%`;
+      bar.style.width = `${(finish - start) * 100 / steps}%`;
+      bar.className = gapState(interval);
       track.append(bar);
       const end = interval.end !== interval.start ? `–${interval.end}` : "";
-      return new Option(`${order + 1}/${intervals.length}　轮 ${interval.cycle} · F${interval.start}${end}`, order);
+      return new Option(`${gapStatus(interval)} · 第 ${interval.cycle} 轮 F${interval.start}${end}`, order);
     });
-    events.replaceChildren(new Option(`${intervals.length} 个干涉区间`, ""), ...choices);
+    events.replaceChildren(new Option(`${label} · ${intervals.length} 个异常区间`, ""), ...choices);
     events.options[0].disabled = true;
     get("interval-track").replaceChildren(track);
-    get("timeline-caption").textContent = intervals.length ? `${segmentName(span)} 红色标记为干涉区间` :
-      `${segmentName(span)} ${data[span].clearance ? "未检出结构干涉" : data[span].warning ? "净空数据异常" : "未检查结构净空"}`;
-    drawFrame(index);
+    const status = intervals.length ? "红色为干涉，橙色为间隙不足" :
+      result[`${prefix}clearance`] ? "有效采样帧未发现异常" : current.params.clearance ? "无有效采样" : "未检查净空";
+    get("timeline-caption").textContent = checked(current, kind) ? `${segmentName(span)} · ${label} · ${status}` : `${segmentName(span)} · 无结构或夹具`;
   }
 
   function drawClearance() {
     const line = data[span];
-    const entry = line.clearance?.[index];
     const panel = get("clearance-panel");
-    panel.hidden = !entry;
-    if (!entry) return;
-    panel.classList.toggle("is-hit", entry.interference);
-    get("clearance-title").textContent = `${segmentName(span)} · ${entry.interference ? "结构干涉" : "当前净空"}`;
-    get("clearance-gap").textContent = `${format(entry.value, 2)} mm`;
+    panel.hidden = !current.params.clearance || !checked(current, surface);
+    if (panel.hidden) return;
+    for (const button of gapChoices) {
+      const kind = button.dataset.surface;
+      const {prefix, label} = surfaces[kind];
+      const sample = line[`${prefix}clearance`]?.[index];
+      button.hidden = !checked(current, kind);
+      button.setAttribute("aria-pressed", String(kind === surface));
+      button.dataset.state = gapState(sample);
+      button.querySelector("span").textContent = `${label}${gapStatus(sample)}`;
+      button.querySelector("strong").textContent = sample ? `${format(sample.value, 3)} mm` : "—";
+    }
+    const {prefix, label} = surfaces[surface];
+    const entry = line[`${prefix}clearance`]?.[index];
+    panel.dataset.state = gapState(entry);
+    get("clearance-title").textContent = `${segmentName(span)} · ${label}${gapStatus(entry)}`;
+    get("locate-gap").hidden = !entry?.point_mm;
     const from = ChronoModels.anchorName(current.model, ChronoModels.line(current.model, span).from);
-    const arc = Number.isFinite(entry.arc_mm) ? `距 ${from} 沿线 ${entry.arc_mm.toFixed(1)} mm` : "";
-    get("clearance-detail").textContent = [entry.part, arc, entry.crossing ? "中心线穿越" : ""].filter(Boolean).join(" · ");
-    const worst = line.extrema.min_structure_gap_mm;
-    get("worst-gap").textContent = `最小净空 ${format(worst.value, 2)} mm · ${frameName(worst)} ↗`;
-    const active = line.intervals.findIndex(item => item.start_index <= index && item.end_index >= index);
+    const arc = Number.isFinite(entry?.arc_mm) ? `距 ${from} 沿线 ${entry.arc_mm.toFixed(1)} mm` : "";
+    const extra = entry?.parts && entry.parts !== entry.part ? `干涉部件 ${entry.parts}` : "";
+    get("clearance-detail").textContent = entry ? [entry.part, arc, entry.crossing ? "中心线穿越" : "", extra,
+      !entry.point_mm ? "该记录缺少定位坐标，重新求解并检查净空后可定位" : ""].filter(Boolean).join(" · ") :
+      line[`${prefix}warning`] || `此帧无有效${label}读数，无法判断干涉。`;
+    const worst = line.extrema[`min_${surface}_gap_mm`];
+    get("worst-gap").hidden = !worst;
+    if (worst) get("worst-gap").textContent = `最小${label}净空 ${format(worst.value, 3)} mm · ${frameName(worst)} ↗`;
+    const active = intervals.findIndex(item => item.start_index <= index && item.end_index >= index);
     events.value = active < 0 ? "" : String(active);
-    get("prev-event").disabled = !line.intervals.some(item => item.end_index < index);
-    get("next-event").disabled = !line.intervals.some(item => item.start_index > index);
+    get("prev-event").disabled = !intervals.some(item => item.end_index < index);
+    get("next-event").disabled = !intervals.some(item => item.start_index > index);
+  }
+
+  function locateGap(kind) {
+    if (!data) return;
+    selectSurface(kind);
+    const {prefix, label, curve} = surfaces[kind];
+    const readings = data[span][`${prefix}clearance`];
+    const entry = readings?.[index];
+    if (!entry) {
+      pause();
+      drawFrame(index);
+      ChronoViewer.focus(span, "span", undefined, surface);
+      if (readings) ChronoCurves.setMetric(curve);
+      return;
+    }
+    seekPoint(index, { ...entry, surface, label:`${label}${gapStatus(entry)}`, unit:"mm", color:"span" });
+    ChronoCurves.setMetric(curve, entry);
   }
 
   function jumpEvent(number) {
-    const item = data?.[span].intervals[number];
+    const item = intervals[number];
     if (!item) return;
-    seekPoint(item.index, { ...item, label: `区间 ${number + 1} 最小净空`, unit: "mm", color: "span" });
-    ChronoCurves.setMetric("gap", item);
+    seekPoint(item.index, { ...item, surface, label: `${surfaces[surface].label}${gapStatus(item)}区间最小净空`, unit: "mm", color: "span" });
+    ChronoCurves.setMetric(surfaces[surface].curve, item);
   }
 
   function refreshScale() {
@@ -355,7 +460,7 @@ window.ChronoReview = (() => {
 
   function updateCurves() {
     const segment = ChronoModels.line(current.model, span);
-    ChronoCurves.update({id:current.id, baseId:baseData ? reference.id : null, span, segment: { name:ChronoModels.spanName(current.model, span),
+    ChronoCurves.update({id:current.id, baseId:baseData ? reference.id : null, span, threshold:current.params.safety_gap_mm || 0, segment: { name:ChronoModels.spanName(current.model, span),
       from:ChronoModels.anchorName(current.model, segment.from), to:ChronoModels.anchorName(current.model, segment.to) }, index, analysis:data, baseAnalysis:baseData});
   }
 
@@ -387,14 +492,16 @@ window.ChronoReview = (() => {
   function seekPoint(next, point) {
     if (!data?.frames[next]) return;
     pause();
+    if (point.surface && point.surface !== surface) selectSurface(point.surface);
     drawFrame(next);
     const saved = data.frames[index];
     const section = !point.isBase && point.element ? {element: point.element, eta: point.eta} : undefined;
-    ChronoViewer.focus(span, point.color, section);
+    ChronoViewer.focus(span, point.color, section, point.surface);
     const value = Number.isFinite(point.value) ? ` ${Number(point.value.toPrecision(5))} ${point.unit || ""}` : "";
-    const original = point.frame !== saved.frame ? `源帧 F${point.frame}，最近回放帧 F${saved.frame}` : `F${saved.frame}`;
+    const step = point.step == null ? "" : point.step === 0 ? "初态 · " : `第 ${point.step} 步开始 · `;
+    const original = point.frame !== saved.frame ? `源帧 F${Number(point.frame.toPrecision(10))}，最近回放帧 F${saved.frame}` : `F${saved.frame}`;
     const arc = section ? ` · 参考弧长 ${point.arc_mm.toFixed(1)} mm` : "";
-    note(`${point.assembly ? "" : segmentName(span) + " "}${point.label || ""}${value} · 第 ${saved.cycle} 轮 ${original}${arc}`, point.assembly ? null : point.color);
+    note(`${point.assembly ? "" : segmentName(span) + " "}${point.label || ""}${value} · ${step}第 ${saved.cycle} 轮 ${original}${arc}`, point.assembly ? null : point.color);
     const scene = get("viewer").getBoundingClientRect();
     if (scene.bottom < 80 || scene.top > window.innerHeight) get("viewer").scrollIntoView({block:"start"});
   }
@@ -450,9 +557,15 @@ window.ChronoReview = (() => {
     get("play-motion").onclick = togglePlay;
     get("prev-frame").onclick = () => { pause(); drawFrame(index - 1); };
     get("next-frame").onclick = () => { pause(); drawFrame(index + 1); };
-    get("prev-event").onclick = () => jumpEvent(data[span].intervals.findLastIndex(item => item.end_index < index));
-    get("next-event").onclick = () => jumpEvent(data[span].intervals.findIndex(item => item.start_index > index));
-    get("worst-gap").onclick = () => jumpMetric(span, metrics.find(metric => metric.key === "min_structure_gap_mm"), false);
+    get("prev-event").onclick = () => jumpEvent(intervals.findLastIndex(item => item.end_index < index));
+    get("next-event").onclick = () => jumpEvent(intervals.findIndex(item => item.start_index > index));
+    get("worst-gap").onclick = () => jumpMetric(span, metrics.find(metric => metric.key === `min_${surface}_gap_mm`), false);
+    get("locate-gap").onclick = () => locateGap(surface);
+    for (const button of gapChoices) button.onclick = () => locateGap(button.dataset.surface);
+    get("viewer").addEventListener("gapchange", event => {
+      if (span !== event.detail.span) setSpan(event.detail.span);
+      locateGap(event.detail.surface);
+    });
     events.onchange = () => jumpEvent(Number(events.value));
     source.onfocus = pause;
     cycle.onchange = source.onchange = seekNumber;
@@ -473,5 +586,5 @@ window.ChronoReview = (() => {
     });
   }
 
-  return { init, select, pose, pause, refreshScale };
+  return { init, select, pose, pause, refreshScale, jumpContact };
 })();

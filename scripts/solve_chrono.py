@@ -22,9 +22,10 @@ if (HERE / 'sitepackages').is_dir():
     sys.path.insert(0, str(HERE / 'sitepackages'))
 import numpy as np
 
+from chrono_contact import CableContacts, ContactLaw
 from chrono_exports import DEFAULT_SECTION_ETA, DetailWriter, parse_section_eta
-from chrono_coupled import EndConstraint, SlidingGuide, guide_preform
-from chrono_topology import MATERIAL, cable_map, flexible, index_by_id, path_slice, read_model
+from chrono_coupled import EndConstraint, GuideTrackingError, SlidingGuide, guide_preform
+from chrono_topology import MATERIAL, cable_map, display_names, flexible, index_by_id, path_slice, read_model
 
 METRIC_NAMES = (
     'node_bend_radius_mm', 'reconstructed_bend_radius_mm', 'node_bend_at_rest_mm',
@@ -39,6 +40,7 @@ CONTACT_METRIC_NAMES = (
     'rigid_contact_sum_of_pair_force_N',
 )
 CABLE_METRIC_NAMES = tuple(name.replace('rigid_', 'cable_') for name in CONTACT_METRIC_NAMES)
+FIXTURE_METRIC_NAMES = tuple(name.replace('rigid_', 'fixture_') for name in CONTACT_METRIC_NAMES) + ('fixture_friction_peak_N',)
 
 
 def norms(vectors):
@@ -169,6 +171,24 @@ def timeline(data, cycles, refinements, until):
     return indices, round_ids, times, alpha, previous, following
 
 
+def source_sample(data, clock, tick):
+    """Identify a fractional frame, including the step across a cycle boundary."""
+    indices, cycles, _, interp, previous, following = clock
+    frames = data['frames']
+    left, right = previous[tick], following[tick]
+    fraction = interp[tick, 0, 0]
+    first, last = frames[indices[left]], frames[indices[right]]
+    if fraction and cycles[left] != cycles[right]:
+        first = data['reference_frames'][1]
+        return first + fraction * (last - first), cycles[right]
+    return first + fraction * (last - first), cycles[left]
+
+
+def step_description(data, clock, tick, dt):
+    frame, cycle = source_sample(data, clock, tick)
+    return f'第 {cycle} 轮 F{frame:.9g}，t={tick*dt:.6f} s，步长 {dt*1000:.6g} ms'
+
+
 def section_geometry(points, directors, s0, divisions):
     """Reconstruct the preformed smooth centerline using Chrono nodal positions and X directors."""
     t = np.linspace(0., 1., divisions + 1)[None, :, None]
@@ -225,26 +245,35 @@ def span_spec(model, span):
     return ends, path_slice(model, segment), kinds, guides
 
 
-def beam_steps(data, args, ch, fea, system, origin, tag, contact, detail_writer, clock):
-    """Supply boundary conditions before the common step, then read this beam's state."""
-    ends, path, kinds, guide_ids = span_spec(args.model, args.span)
+def beam_preform(data, model, span, origin, elements, length_mm):
+    ends, path, _, guide_ids = span_spec(model, span)
     a = ends[0]
     shape = data['paths'][0, path].copy()-origin
     shape[[0,-1]] = data['anchor_positions'][0,ends]-origin
     tangents = data['anchor_tangents'][0,ends]
     if len(shape) < 2 or np.any(norms(np.diff(shape, axis=0)) < 1.e-12):
-        raise ValueError(f'{args.span} 预形中心线包含缺失或重合的点。')
+        raise ValueError(f'{span} 预形中心线包含缺失或重合的点。')
+    knots = ()
     if guide_ids:
-        vertices = [args.model['anchors'][index]['vertex'] - path.start for index in guide_ids]
+        vertices = [model['anchors'][index]['vertex'] - path.start for index in guide_ids]
         shape[vertices] = data['anchor_positions'][0,guide_ids]-origin
         directions = data['anchor_tangents'][0,[a, *guide_ids, ends[1]]]
         start, preform_scale, guide_length, knots = guide_preform(
-            shape, directions, vertices, args.elements, args.length_mm/1000, make_reference)
+            shape, directions, vertices, elements, length_mm/1000, make_reference)
     else:
-        start, preform_scale, guide_length = make_reference(shape, tangents, args.elements, args.length_mm/1000)
+        start, preform_scale, guide_length = make_reference(shape, tangents, elements, length_mm/1000)
     node_tangents = np.vstack((tangents[0], unit(start[2:] - start[:-2]), tangents[1]))
     if guide_ids:
         node_tangents[knots] = directions[1:-1]
+    return start, node_tangents, knots, preform_scale, guide_length
+
+
+def beam_steps(data, args, ch, fea, system, origin, tag, contact, detail_writer, clock):
+    """Supply boundary conditions before the common step, then read this beam's state."""
+    ends, _, kinds, guide_ids = span_spec(args.model, args.span)
+    a = ends[0]
+    start, node_tangents, knots, preform_scale, guide_length = beam_preform(
+        data, args.model, args.span, origin, args.elements, args.length_mm)
     reference_arc = arc(start)
     mesh = fea.ChMesh()
     mesh.SetTag(tag)
@@ -264,7 +293,7 @@ def beam_steps(data, args, ch, fea, system, origin, tag, contact, detail_writer,
     material.SetRayleighDampingAlpha(args.rayleigh_alpha)
     nodes = []
     normal = unit(data['anchor_world'][0,a,:3,0])
-    if abs(normal @ tangents[0]) > .99:
+    if abs(normal @ node_tangents[0]) > .99:
         normal = unit(data['anchor_world'][0,a,:3,1])
     basis = ch.ChMatrix33d()
     for point, tangent in zip(start, node_tangents):
@@ -278,14 +307,11 @@ def beam_steps(data, args, ch, fea, system, origin, tag, contact, detail_writer,
 
     beams = add_euler_beams(ch, fea, mesh, nodes, material)
 
-    friction = args.contact_mu
-    requested_kt = args.contact_kn if args.contact_kt is None else args.contact_kt
-    tangent_stiffness = requested_kt if friction else 0.
-    tangent_damping = args.contact_gt if friction else 0.
-    structure = contact is not None and bool(contact.bodies)
+    structure = contact is not None and contact.structure
+    fixtures = contact is not None and contact.fixtures
     cable_contact = contact is not None and contact.cables
     if contact is not None:
-        contact.add_beam(mesh, nodes, args.diameter_mm/2000)
+        contact.add_beam(mesh, nodes, args.diameter_mm/2000, index_by_id(flexible(args.model))[args.span])
     system.Add(mesh)
 
     ground = ch.ChBody()
@@ -321,6 +347,10 @@ def beam_steps(data, args, ch, fea, system, origin, tag, contact, detail_writer,
     frames = data['frames'][indices]
     frame_spacing = data['frames'][1] - data['frames'][0]
     last_tick = len(position_targets) - 1
+    contact_names = ((CONTACT_METRIC_NAMES if structure else ()) + (CABLE_METRIC_NAMES if cable_contact else ())
+                     + (FIXTURE_METRIC_NAMES if fixtures else ()))
+    step_contacts = np.empty((last_tick + 1, len(contact_names)))
+    max_spacing = 0.
     node_stride = args.node_output_every if detail_writer is not None else 0
     section_stride = args.section_output_every if detail_writer is not None else 0
     coordinates, node_frames, centerlines = [], [], []
@@ -344,7 +374,13 @@ def beam_steps(data, args, ch, fea, system, origin, tag, contact, detail_writer,
         iterations = yield
         max_step_iters = max(max_step_iters, int(iterations))
         pi, ri = zip(*(link.errors(p, q) for link, p, q in zip(links, targets_p, targets_q)))
-        readings = [guide.measure() for guide in guides]
+        try:
+            readings = [guide.measure() for guide in guides]
+        except GuideTrackingError as error:
+            label = display_names(args.model)['anchors'][str(error)]
+            raise RuntimeError(
+                f'滑动导向超出可追踪区间（{label}）。{step_description(data, clock, tick, dt)}。'
+                '请检查导向轨迹和线长，或增加「每子步积分细分」后复算。') from None
         for index, (error, _, position) in enumerate(readings):
             guide_peaks[index] = max(guide_peaks[index], error)
             if index and readings[index-1][2] >= position:
@@ -355,20 +391,16 @@ def beam_steps(data, args, ch, fea, system, origin, tag, contact, detail_writer,
         record_nodes = node_stride and (tick % node_stride == 0 or tick == last_tick)
         record_sections = section_stride and (tick % section_stride == 0 or tick == last_tick)
         if record_nodes or record_sections:
-            left, right = previous[tick], following[tick]
-            fraction = interp[tick, 0, 0]
-            if fraction and cycle[left] != cycle[right]:
-                # Label the interpolation from zero in the next operating cycle.
-                source_frame = frames[right] - (1. - fraction) * frame_spacing
-                source_cycle = cycle[right]
-            else:
-                source_frame = frames[left] + fraction * (frames[right] - frames[left])
-                source_cycle = cycle[left]
+            source_frame, source_cycle = source_sample(data, clock, tick)
             if record_nodes:
                 detail_writer.record_nodes(tick, time, source_frame, source_cycle, nodes, origin)
             if record_sections:
                 detail_writer.record_elements(tick, time, source_frame, source_cycle, beams)
 
+        if contact is not None:
+            step_contacts[tick] = contact.collect(tag)
+            if not np.isfinite(step_contacts[tick]).all():
+                raise RuntimeError(f'{args.span} 接触指标无效。{step_description(data, clock, tick, dt)}。')
         if tick % args.refinements:
             continue
 
@@ -380,7 +412,9 @@ def beam_steps(data, args, ch, fea, system, origin, tag, contact, detail_writer,
         phys = p+origin
         line, bend, _ = section_geometry(p, quaternion_axis_x(q), reference_arc, cubic)
         geometric_radius, at = node_bend(p, reference_arc)
-        strain = norms(np.diff(p,axis=0))/np.diff(reference_arc)-1.
+        spacing = norms(np.diff(p, axis=0))
+        max_spacing = max(max_spacing, float(spacing.max()))
+        strain = spacing/np.diff(reference_arc)-1.
         if tick:
             force_moment = np.asarray([link.reaction() for link in links])
         else:
@@ -401,10 +435,10 @@ def beam_steps(data, args, ch, fea, system, origin, tag, contact, detail_writer,
             max_twist = max(max_twist, np.abs(values[j,:,3]/g_j).max())
         stats.append((geometric_radius,1000/max(bend,1e-12),at,
                       force_moment[0,0],force_moment[1,0],force_moment[0,1],force_moment[1,1],
-                      strain.min(),strain.max(),(norms(np.diff(p,axis=0)).sum()/reference_arc[-1])-1.,
+                      strain.min(),strain.max(),(spacing.sum()/reference_arc[-1])-1.,
                       forces.max(),forces.min(),max_k,max_twist,*pi,*ri,iterations if tick else 0.))
         if contact is not None:
-            stats[-1] += contact.collect(tag)
+            stats[-1] += tuple(step_contacts[tick])
         stats[-1] += tuple(value for row in readings for value in row)
         frame = frames[idx]
         if abs(frame-round(frame))<1e-8:
@@ -414,7 +448,7 @@ def beam_steps(data, args, ch, fea, system, origin, tag, contact, detail_writer,
             centerlines.append(line+origin)
             element_strain.append(strain)
             section_wrenches.append(values)
-        if tag == 1 and idx and idx % 600 == 0:
+        if tag == 1 and idx and idx % max(1, 240 // args.refinements) == 0:
             print(f'progress {idx}/{len(indices)-1}, source frame {frame:g}, cycle {cycle[idx]}, max iterations {max_step_iters}',flush=True)
 
     rest_length_mm = 1000*sum(beam.GetRestLength() for beam in beams)
@@ -428,6 +462,7 @@ def beam_steps(data, args, ch, fea, system, origin, tag, contact, detail_writer,
         'EA_N': material.GetAxialRigidity(), 'EI_N_m2': material.GetBendingRigidityY(),
         'GJ_N_m2': material.GetTorsionRigidityX(),
         'elements': args.elements, 'initial_reference_frame': int(frames[0]), 'preform_scale': preform_scale,
+        'max_sample_spacing_mm': 1000*max_spacing, 'refinements': args.refinements,
         'dt_s': dt, 'hht_alpha': -.2, 'nonlinear_iterations_limit': args.max_iters,
         'nonlinear_step_iterations_max': max_step_iters, 'cycles': args.cycles,
         'gravity_m_s2': list(gravity),
@@ -436,6 +471,7 @@ def beam_steps(data, args, ch, fea, system, origin, tag, contact, detail_writer,
         'max_endpoint_tracking_error_mm': worst_follow, 'last_time_s': float(times[-1]),
         'last_source_frame': float(data['frames'][indices[-1]]),
         'coupled': args.coupled, 'endpoint_constraints': kinds, 'structure_contact': structure,
+        'fixture_contact': fixtures,
         'cable_contact': cable_contact, 'cycle_reference_frame': int(data['reference_frames'][1]),
         'tracking_note': 'Only constrained components contribute to tracking errors. Free components have zero reaction.',
         'material_note': 'Homogeneous circular beam using the cable properties from the model manifest.',
@@ -449,38 +485,61 @@ def beam_steps(data, args, ch, fea, system, origin, tag, contact, detail_writer,
                                       model='Frictionless transverse penalty at a moving point on a continuous Hermite curve; '
                                             'element association updated between integration steps, no eye clearance or friction.')
                                   for guide, error in zip(guides, guide_peaks)]
-    if contact is not None:
-        model = 'Hooke SMC with OneStep friction' if friction else 'frictionless Hooke SMC'
+    if structure or cable_contact:
+        model = 'Hooke SMC with OneStep friction' if contact.law.mu else 'frictionless Hooke SMC'
         meta['contact'] = {
             'model': f'{model}; Beam FE node spheres vs rigid triangle meshes',
-            'normal_stiffness_N_m': args.contact_kn, 'normal_damping_s_inv': args.contact_gn,
-            'friction_coefficient': friction, 'tangential_stiffness_N_m': tangent_stiffness,
-            'tangential_damping_s_inv': tangent_damping,
+            **contact.law.metadata(),
             'contact_radius_mm': args.diameter_mm/2,
-            'note': 'Structure contact only. Fittings, fixed spans and self-contact are excluded.',
+            'note': 'Structure contact law. Fixed spans and self-contact are excluded.',
             'metrics_note': 'contact pairs evaluated at integration step start; each force is its vector magnitude, '
                             'including friction when enabled; sum of magnitudes is not a resultant',
         }
         if cable_contact:
-            meta['contact'].update(model=f'{model}; beam capsules' + (' and node spheres vs rigid meshes' if structure else ''),
-                                   note='Distinct flexible spans. Contacts within the sum of the radii of a shared terminal, '
-                                        'fixed spans, fittings and within-span self-contact excluded.')
-    metric_names = METRIC_NAMES + (CONTACT_METRIC_NAMES if structure else ()) + (CABLE_METRIC_NAMES if cable_contact else ())
+            meta['contact'].update(model=f'{model}; swept beam segments' + (' and node spheres vs rigid meshes' if structure else ''),
+                                   note='Distinct flexible spans. Linear segment weights and balanced forces and moments '
+                                        'at the common contact midpoint. Shared terminal region, fixed spans and '
+                                        'within-span self-contact excluded.')
+    if fixtures:
+        meta['fixture_contact_law'] = {
+            **contact.fixture_law.metadata(),
+            'model': 'Hooke SMC with OneStep friction' if contact.fixture_law.mu else 'frictionless Hooke SMC',
+            'contact_radius_mm': args.diameter_mm/2,
+            'note': 'Beam node spheres vs prescribed fixture meshes. Exclusions use current nodal polyline arc '
+                    'from the matching end or projected sliding support. Free ends have no exclusion.',
+            'metrics_note': 'Pairs at step start. Peaks are the largest single-pair force magnitude and tangential '
+                            'force magnitude per sample. The sum of magnitudes is not a resultant.',
+        }
+    meta['contact_peaks'] = {}
+    for column, name in enumerate(contact_names):
+        if name.endswith(('_penetration_mm', '_peak_N')):
+            step = int(step_contacts[:, column].argmax())
+            detected = max(0, step-1)
+            frame, round_id = source_sample(data, clock, detected)
+            meta['contact_peaks'][name] = dict(value=float(step_contacts[step, column]), step=step,
+                                               time_s=detected*dt, cycle=int(round_id), frame=float(frame))
+    metric_names = METRIC_NAMES + contact_names
     metric_names += tuple(f'guide_{guide.name}_{field}' for guide in guides
                           for field in ('error_mm', 'force_N', 'rest_position_mm'))
     metrics = np.asarray(stats)
     return dict(frames=frames[replay_ids],times_s=times[replay_ids],cycle=cycle[replay_ids],
                 nodes=np.asarray(coordinates),node_frames=np.asarray(node_frames),centerline=np.asarray(centerlines),
                 metric_frames=frames,metric_times_s=times,metric_cycle=cycle,metrics=metrics,
+                step_contact_names=np.asarray(contact_names, dtype=str), step_contact_metrics=step_contacts,
                 metric_names=np.asarray(metric_names),element_reference_arclength_m=reference_arc,
                 element_axial_strain=np.asarray(element_strain),section_wrenches=np.asarray(section_wrenches),
                 meta_json=np.array(json.dumps(meta,ensure_ascii=False)),diameter_m=args.diameter_mm/1000,
                 span=np.asarray(args.span), rest_length_mm=rest_length_mm)
 
 
-def solve_system(data, settings, ch, fea, writers):
-    from chrono_contact import CableContacts
+def contact_law(args, prefix):
+    kn, gn, mu, kt, gt = (getattr(args, f'{prefix}_{key}') for key in ('kn', 'gn', 'mu', 'kt', 'gt'))
+    if kt is None:
+        kt = kn
+    return ContactLaw(kn, gn, mu, kt if mu else 0., gt if mu else 0.)
 
+
+def solve_system(data, settings, ch, fea, writers):
     args = settings[0]
     clock = timeline(data, args.cycles, args.refinements, args.until)
     indices, _, _, interp, previous, following = clock
@@ -490,13 +549,13 @@ def solve_system(data, settings, ch, fea, writers):
     system.SetNumThreads(1, 1, 1)
     system.SetGravitationalAcceleration(ch.ChVector3d(*args.gravity))
     structure = args.contact_geometry is not None and len(data.get('part_names', ())) > 0
+    fixtures = args.fixture_geometry is not None and len(data.get('fixture_names', ())) > 0
     cable_contact = len(settings) > 1
     contact = None
-    if structure or cable_contact:
-        contact = CableContacts(ch, fea, system, origin, args.contact_geometry, data, orientation_quaternion,
-                                stiffness=args.contact_kn, damping=args.contact_gn, cables=cable_contact,
-                                friction=args.contact_mu, tangent_damping=args.contact_gt,
-                                tangent_stiffness=args.contact_kn if args.contact_kt is None else args.contact_kt)
+    if structure or fixtures or cable_contact:
+        contact = CableContacts(ch, fea, system, origin, data, orientation_quaternion, model=args.model,
+                                cables=cable_contact, directory=args.contact_geometry, law=contact_law(args, 'contact'),
+                                fixture_directory=args.fixture_geometry, fixture_law=contact_law(args, 'fixture'))
     solver = ch.ChSolverSparseQR() if args.solver == 'QR' else ch.ChSolverSparseLU()
     solver.UseSparsityPatternLearner(True)
     solver.LockSparsityPattern(True)
@@ -513,12 +572,14 @@ def solve_system(data, settings, ch, fea, writers):
              for tag, (options, writer) in enumerate(zip(settings, writers, strict=True), 1)]
     for beam in beams:
         next(beam)
-    if cable_contact:
-        contact.pair_beams(flexible(args.model))
+    if contact is not None:
+        contact.configure_filters(flexible(args.model) if cable_contact else ())
     results = []
-    for tick, fraction in enumerate(interp):
+    for tick in range(len(interp)):
         if contact is not None:
-            contact.advance(indices[previous[tick]], indices[following[tick]], float(fraction[0,0]), dt)
+            # Chrono detects collisions against the beam at the beginning of the step.
+            start = max(0, tick - 1)
+            contact.advance(indices[previous[start]], indices[following[start]], float(interp[start,0,0]), dt)
         iterations = 0
         if tick == 0:
             system.Setup()
@@ -531,9 +592,11 @@ def solve_system(data, settings, ch, fea, writers):
             if abs(system.GetChTime()-time)>1.e-8:
                 raise RuntimeError(f'Chrono time {system.GetChTime():.9f} missed target {time:.9f}')
             iterations = hht.GetNumStepIterations()
-            if iterations >= args.max_iters:
-                raise RuntimeError(f'At simulation t={time:.6f} s HHT reached {int(iterations)} iterations.')
-        if contact is not None and tick % args.refinements == 0:
+            if hht.GetNumTerminated():
+                raise RuntimeError(
+                    f'HHT 未收敛。{step_description(data, clock, tick, dt)}，本步迭代 {int(iterations)} 次'
+                    f'（上限 {args.max_iters} 次）。请核对运动和接触穿透，或增加「每子步积分细分」后复算。')
+        if contact is not None:
             contact.sample()
         for beam in beams:
             try:
@@ -585,12 +648,13 @@ def main():
     parser.add_argument('--solver', choices=('QR','LU'), default='QR')
     parser.add_argument('--gravity', nargs=3, metavar=('GX', 'GY', 'GZ'), type=float, default=(0., 0., 0.),
                         help='Global acceleration in m/s² (default: 0 0 0; starts from the unloaded preform)')
-    parser.add_argument('--contact-geometry', type=Path, help='Directory containing rigid_meshes.npz')
-    parser.add_argument('--contact-kn', type=float, default=300., help='Normal Hooke stiffness in N/m')
-    parser.add_argument('--contact-gn', type=float, default=.025, help='Normal mass-scaled damping parameter in s^-1')
-    parser.add_argument('--contact-mu', type=float, default=0., help='Contact friction coefficient (default: 0)')
-    parser.add_argument('--contact-kt', type=float, help='Tangential OneStep stiffness in N/m (default: Kn when friction is enabled)')
-    parser.add_argument('--contact-gt', type=float, default=0., help='Tangential mass-scaled damping parameter in s^-1')
+    for prefix, filename in (('contact', 'rigid_meshes.npz'), ('fixture', 'fixture_meshes.npz')):
+        parser.add_argument(f'--{prefix}-geometry', type=Path, help=f'Directory containing {filename}')
+        parser.add_argument(f'--{prefix}-kn', type=float, default=300., help='Normal Hooke stiffness in N/m')
+        parser.add_argument(f'--{prefix}-gn', type=float, default=.025, help='Normal mass-scaled damping parameter in s^-1')
+        parser.add_argument(f'--{prefix}-mu', type=float, default=0., help='Contact friction coefficient (default: 0)')
+        parser.add_argument(f'--{prefix}-kt', type=float, help='Tangential OneStep stiffness in N/m (default: Kn when friction is enabled)')
+        parser.add_argument(f'--{prefix}-gt', type=float, default=0., help='Tangential mass-scaled damping parameter in s^-1')
     parser.add_argument('--detail-dir', type=Path, help='Optional detail output directory (default: <output-stem>_details)')
     parser.add_argument('--node-output-every', type=int, default=0, metavar='N',
                         help='Write nodes.csv every N integration steps including initial/final (0: off)')
@@ -607,18 +671,20 @@ def main():
         parser.error('--coupled uses all lengths and flexible spans from model.json.')
     if not args.coupled and args.span not in index_by_id(flexible(args.model)):
         parser.error('Please select a flexible span from model.json with --span.')
-    positive = (args.contact_kn, args.guide_stiffness)
+    positive = (args.contact_kn, args.fixture_kn, args.guide_stiffness)
     if args.length_mm is not None:
         positive += (args.length_mm,)
     if not all(math.isfinite(value) and value > 0 for value in positive):
         parser.error('Length, contact stiffness and guide stiffness must be finite and positive.')
-    nonnegative = (args.contact_gn, args.contact_mu, args.contact_gt, args.rayleigh_alpha, args.rayleigh_beta)
-    if args.contact_kt is not None:
-        nonnegative += (args.contact_kt,)
+    nonnegative = (args.contact_gn, args.contact_mu, args.contact_gt, args.fixture_gn, args.fixture_mu,
+                   args.fixture_gt, args.rayleigh_alpha, args.rayleigh_beta)
+    nonnegative += tuple(value for value in (args.contact_kt, args.fixture_kt) if value is not None)
     if not all(math.isfinite(value) and value >= 0 for value in nonnegative):
         parser.error('Contact friction, damping, and tangential stiffness must be finite and nonnegative.')
     if (args.contact_geometry is not None or args.coupled) and args.contact_mu and args.contact_kt == args.contact_gt == 0:
         parser.error('Contact friction needs positive tangential stiffness or damping.')
+    if args.fixture_geometry is not None and args.fixture_mu and args.fixture_kt == args.fixture_gt == 0:
+        parser.error('Fixture friction needs positive tangential stiffness or damping.')
     if not all(math.isfinite(value) for value in args.gravity):
         parser.error('Gravity acceleration components must be finite.')
     if args.elements<4 or min(args.refinements,args.cycles,args.replay_divisions,args.max_iters)<1 or math.isnan(args.until):
@@ -635,6 +701,10 @@ def main():
             keys += ('part_names',)
             if len(archive['part_names']):
                 keys += ('part_world',)
+        if args.fixture_geometry is not None:
+            if 'fixture_names' not in archive or not len(archive['fixture_names']):
+                parser.error('Fixture contact requires fixture meshes and prescribed motion.')
+            keys += ('fixture_names', 'fixture_world')
         data = {key:archive[key] for key in keys}
         motion = args.model['motion']
         data['reference_frames'] = archive.get('reference_frames')

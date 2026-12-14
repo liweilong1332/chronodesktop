@@ -20,8 +20,8 @@ const states = {
 const activeStatuses = ["queued", "running", "cancelling"];
 const terminalStatuses = ["complete", "failed", "cancelled"];
 const stages = {
-  queued: "等待求解", snapshot: "保存模型、运动与网格", solve_coupled: "联合求解各活动段", pairs: "检查结构与线段间净空", summary: "整理结果",
-  complete: "计算完成", failed: "计算中断", cancelled: "已停止计算",
+  queued: "等待求解", snapshot: "保存模型、运动与网格", solve_coupled: "联合求解各活动段", pairs: "检查结构、夹具与线间净空", summary: "整理结果",
+  complete: "计算完成", failed: "计算中断", cancelled: "已停止计算", compare: "比较相邻步长",
 };
 const timeOptions = { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false };
 const timeFormat = new Intl.DateTimeFormat("zh-CN", timeOptions);
@@ -46,7 +46,7 @@ let undoSettings = null;
 let page = "single";
 let firstLoad = true;
 let modelRevision = 0;
-const hasCurrentSettings = () => config?.workbench_version === 3 && Boolean(config.model);
+const hasCurrentSettings = () => config?.workbench_version === 4 && Boolean(config.model);
 const supportsRunDeletion = () => config?.can_delete_runs === true;
 const canDeleteRuns = () => online && supportsRunDeletion() && !actionRunId && !submitting;
 
@@ -78,11 +78,15 @@ function activeRun() {
 
 function updateStart() {
   const active = activeRun();
-  start.disabled = page !== "single" || !online || !hasCurrentSettings() || submitting || ChronoModels.busy || Boolean(active);
+  const unavailable = !online || !hasCurrentSettings() || submitting || ChronoModels.busy;
+  start.disabled = page !== "single" || unavailable || Boolean(active);
   trial.disabled = start.disabled;
+  for (const id of ["edit-run", "refine-run", "retry-run"]) {
+    byId(id).disabled = unavailable || Boolean(actionRunId);
+  }
   byId("restore-example").disabled = !online || !hasCurrentSettings() || ChronoModels.busy;
   text(byId("queue-summary"), queue.paused ? "已暂停" : queue.pending ? `${queue.pending} 等待` : "");
-  byId("update-note").hidden = !online || (hasCurrentSettings() && supportsRunDeletion());
+  byId("update-note").hidden = !online || (hasCurrentSettings() && supportsRunDeletion() && config.can_verify_steps);
   const label = active?.status === "cancelling" ? "正在取消…" : active?.status === "queued" && queue.paused ? "队列已暂停" : "计算进行中";
   text(byId("start-run-label"), submitting ? "正在检查参数…" : active ? label : "运行求解");
   byId("active-run-note").hidden = !online || !active;
@@ -117,6 +121,27 @@ function updateOutput(toggle, group, interval, sourceRate, description) {
   text(byId(`${group}-hint`), `${description}${frequency}`);
 }
 
+function contactSpacingHint(model) {
+  const elements = field("elements").valueAsNumber;
+  if (!Number.isInteger(elements) || elements < 4 || ChronoModels.mismatch()) return "";
+  const { lengths, materials } = ChronoModels.values();
+  let widest;
+  for (const cable of model.cables) {
+    const diameter = materials[cable.id].diameter_mm;
+    if (!(diameter > 0)) continue;
+    for (const span of cable.spans) {
+      if (span.type !== "flexible") continue;
+      const spacing = lengths[span.id] / elements;
+      const ratio = spacing / diameter;
+      if (ratio > (widest?.ratio ?? 1)) widest = { span, diameter, spacing, ratio };
+    }
+  }
+  if (!widest) return "";
+  const name = ChronoModels.spanName(model, widest.span.id);
+  return `「${name}」平均单元长度约 ${rateFormat.format(widest.spacing)} mm，超过线缆外径 ${rateFormat.format(widest.diameter)} mm。` +
+    "节点之间可能漏检接触。建议在「高级参数」增加每段梁单元数，并复核净空。";
+}
+
 function updateForm() {
   modelRevision++;
   message("model-note", "");
@@ -140,10 +165,29 @@ function updateForm() {
   if (field("contact").disabled) field("contact").checked = false;
   text(byId("contact-hint"), field("contact").disabled ? "此模型没有结构件。" : "活动段节点可与随动刚体网格接触。");
   const contact = field("contact").checked;
+  const fixture = field("fixture_contact");
+  fixture.disabled = !model.fixtures?.length;
+  if (fixture.disabled) fixture.checked = false;
+  text(byId("fixture-hint"), fixture.disabled ? "此模型没有夹具。" :
+    fixture.checked ? "跳过本夹具的安装排除区。可在「载荷与接触」单独设置摩擦。" : "开启后，夹具网格可推挤线缆。请先核对安装排除区。");
+  const quality = config?.can_verify_steps === true;
+  byId("quality-settings").hidden = !quality;
+  field("auto_mesh").disabled = !contact && !fixture.checked;
+  const automatic = quality && field("auto_mesh").checked && !field("auto_mesh").disabled;
+  message("contact-spacing-hint", !automatic && (contact || fixture.checked) ? contactSpacingHint(model) : "");
+  const verifying = quality && field("verify_steps").checked;
+  enableFields("verify-fields", verifying);
+  const doublings = field("max_doublings").valueAsNumber;
+  const budget = Number.isInteger(doublings) && doublings >= 1 && doublings <= 4 && Number.isInteger(refinements) && refinements > 0;
+  const levels = budget ? Array.from({ length: doublings + 1 }, (_, index) => refinements * 2 ** index) : [];
+  text(byId("verify-hint"), !verifying ? "从高级参数指定的细分开始，自动检查缩小步长后结果是否稳定。" :
+    budget ? `积分细分 ${levels.join(" → ")}。最多约 ${2 ** levels.length - 1} 倍积分步数，每档保留结果与所选明细。` : "最多加密次数可填 1 至 4 的整数。");
   const coupled = field("mode").value === "coupled";
   const singleCoupled = coupled && ChronoModels.flexible(model).length === 1;
   enableFields("gravity-fields", field("gravity").checked);
   enableFields("contact-fields", contact || coupled);
+  enableFields("fixture-fields", fixture.checked);
+  byId("fixture-friction-fields").disabled = !fixture.checked || !(field("fixture_mu").valueAsNumber > 0);
   const fields = byId("contact-fields");
   if (singleCoupled) {
     text(fields.querySelector("legend"), contact ? "结构接触参数" : "接触参数");
@@ -163,7 +207,8 @@ function updateForm() {
   field("clearance").disabled = !blenderReady;
   if (field("clearance").disabled) field("clearance").checked = false;
   text(field("clearance").nextElementSibling, pairs ? "求解后检查净空与线间干涉" : "求解后检查净空与干涉");
-  text(byId("clearance-hint"), blenderReady ? "按保存帧检查几何间隙和干涉。" : "本机未检测到 Blender，可直接求解并回放。");
+  text(byId("clearance-hint"), blenderReady ? "按保存帧检查几何间隙，独立于接触力计算。" : "本机未检测到 Blender，可直接求解并回放。");
+  enableFields("safety-fields", field("clearance").checked && (model.parts?.length || model.fixtures?.length));
   renderDraft();
   if (page === "batch") ChronoBatch.preview();
 }
@@ -207,6 +252,7 @@ function readNumber(input) {
   }
   if (input.hasAttribute("data-positive") && value <= 0) formError(input, `请将“${label}”填为大于 0 的数值。`);
   if (input.validity.rangeUnderflow) formError(input, `“${label}”须大于或等于 ${input.min}。`);
+  if (input.validity.rangeOverflow) formError(input, `“${label}”须小于或等于 ${input.max}。`);
   if (input.validity.stepMismatch) formError(input, `请将“${label}”填为整数。`);
   return value;
 }
@@ -229,16 +275,19 @@ function readForm(short = false) {
   const params = ChronoModels.values(true);
   for (const input of form.querySelectorAll("input[name], select[name]")) {
     const key = input.name;
-    if (input.hasAttribute("data-model-field")) continue;
+    if (input.hasAttribute("data-model-field") || (!config.can_verify_steps && input.closest("#quality-settings"))) continue;
     if (short && key === "cycles") params.cycles = 1;
     else if (short && key === "until") params.until = ChronoModels.trialEnd();
-    else if (input.type === "checkbox") params[key] = input.checked;
+    else if (input.type === "checkbox") params[key] = input.checked && !input.disabled;
     else if (input.type === "number") params[key] = readNumber(input);
     else if (key === "section_eta") params[key] = readEta(input);
     else params[key] = input.value.trim();
   }
   if ((params.contact || params.mode === "coupled") && params.contact_mu > 0 && params.contact_kt === 0 && params.contact_gt === 0) {
     formError(field("contact_kt"), "启用滑动摩擦时，切向刚度和切向阻尼至少有一项须大于 0。");
+  }
+  if (params.fixture_contact && params.fixture_mu > 0 && params.fixture_kt === 0 && params.fixture_gt === 0) {
+    formError(field("fixture_kt"), "启用夹具摩擦时，夹具切向刚度和切向阻尼至少有一项须大于 0。");
   }
   if (params.cycles > 1 && params.until < model.motion.end_frame) {
     formError(field("until"), "多轮计算需要保留第一轮的完整运动。若要提前截止，请将运行循环数设为 1。");
@@ -271,6 +320,7 @@ function statusPill(element, status) {
 function settingsSnapshot() {
   const params = Object.fromEntries([...form.querySelectorAll("[name]:not([data-model-field])")].map(input =>
     [input.name, input.type === "checkbox" ? input.checked : input.value]));
+  if (field("auto_mesh").disabled) params.auto_mesh = false;
   return { ...params, ...ChronoModels.values() };
 }
 
@@ -281,14 +331,19 @@ function differences(left, right, leftModel, rightModel) {
   for (const [enabled, options] of [
     ["gravity", ["gravity_x_m_s2", "gravity_y_m_s2", "gravity_z_m_s2"]],
     ["contact", ["contact_kn", "contact_gn", "contact_mu", "contact_kt", "contact_gt"]],
+    ["fixture_contact", ["fixture_kn", "fixture_gn", "fixture_mu", "fixture_kt", "fixture_gt"]],
+    ["clearance", ["safety_gap_mm"]],
+    ["verify_steps", ["max_doublings", "tolerance_pct", "tolerance_mm"]],
     ["output_nodes", ["node_output_every"]], ["output_sections", ["section_eta", "section_output_every"]],
     ["output_mesh", ["mesh_frame_every"]],
   ]) {
     const coupled = enabled === "contact" && (before.mode === "coupled" || after.mode === "coupled");
     if (!coupled && !before[enabled] && !after[enabled]) options.forEach(key => ignored.add(key));
   }
-  if (!Number(before.contact_mu) && !Number(after.contact_mu)) {
-    ignored.add("contact_kt"); ignored.add("contact_gt");
+  for (const prefix of ["contact", "fixture"]) {
+    if (!Number(before[`${prefix}_mu`]) && !Number(after[`${prefix}_mu`])) {
+      ignored.add(`${prefix}_kt`); ignored.add(`${prefix}_gt`);
+    }
   }
   const label = value => value === true ? "开" : value === false ? "关" : value === "" ? "未填" : value;
   const common = Object.keys(config.defaults).flatMap(key => {
@@ -304,14 +359,15 @@ function differences(left, right, leftModel, rightModel) {
     const first = format(before[key]), second = format(after[key]);
     if (first === second) return [];
     const name = input.labels[0].querySelector("span").textContent.trim().replace("选填", "");
-    return [`${name}　${first} → ${second}`];
+    const group = key.startsWith("fixture_") && input.type === "number" ? "夹具" : "";
+    return [`${group}${name}　${first} → ${second}`];
   });
   return [...ChronoModels.changes(left, right, leftModel, rightModel), ...common];
 }
 
 function renderDraft() {
   const block = byId("draft-info");
-  const changes = selected && config ? differences(selected.params, settingsSnapshot(), selected.model, ChronoModels.model) : [];
+  const changes = selected && config ? differences({ ...selected.params, ...selected.requested }, settingsSnapshot(), selected.model, ChronoModels.model) : [];
   block.hidden = !changes.length;
   text(byId("draft-label"), `与所选算例有 ${changes.length} 项不同`);
   text(byId("draft-diff"), `所选算例 → 待算参数\n${changes.join("\n")}`);
@@ -374,14 +430,18 @@ function inspectRun(run) {
   else window.scrollTo(0, 0);
 }
 
-function replaceDraft(params, note, model, info) {
+function replaceDraft(params, note, model, info, focusField) {
   undoSettings = [settingsSnapshot(), ChronoModels.model, ChronoModels.info];
   byId("undo-preset").hidden = false;
   showSettings(true);
   clearFormError();
   fillForm(params, model, info);
   message("form-note", note);
-  if (page !== "models") byId("length-fields").querySelector("input")?.focus();
+  if (page === "models") return;
+  const target = focusField ? field(focusField) : byId("length-fields").querySelector("input");
+  const details = target?.closest("details");
+  if (details) details.open = true;
+  target?.focus();
 }
 
 function renderComparison() {
@@ -424,6 +484,140 @@ function stageName(run) {
   return stages[run.stage] || run.stage || states[run.status] || "";
 }
 
+function completedRefinement(run) {
+  if (!run.input_digest) return null;
+  const settings = ({ name, input_dir, refinements, verify_steps, max_doublings, tolerance_pct, tolerance_mm,
+    penetration_limit_mm, auto_mesh, ...other }) => JSON.stringify(other, (key, value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(name => [name, value[name]]));
+  });
+  const requested = settings(run.params);
+  let best = null;
+  for (const item of runs) {
+    if (item.status !== "complete" || item.input_digest !== run.input_digest) continue;
+    const count = item.params?.refinements;
+    if (!Number.isInteger(count) || count <= run.params.refinements || (best && count >= best)) continue;
+    if (settings(item.params) === requested) best = count;
+  }
+  return best;
+}
+
+function integrationFailure(run) {
+  if (run?.status !== "failed") return;
+  const cause = /HHT 未收敛|滑动导向超出可追踪区间|At simulation t=(\d+(?:\.\d+)?) s HHT reached (\d+) iterations\./;
+  const saved = cause.test(run.message);
+  const prefix = "RuntimeError: ";
+  const reason = saved ? run.message : !run.quality && run.logs?.findLast(line => line.startsWith(prefix) && cause.test(line))?.slice(prefix.length);
+  if (!reason) return;
+  const [, time, iterations] = reason.match(cause);
+  const stage = saved ? "" : run.message?.match(/^(正在.+。)退出代码 /)?.[1] || "";
+  const detail = time ? `HHT 在 t=${time} s 达到 ${iterations} 次迭代上限。` : reason;
+  const current = run.params?.refinements;
+  const known = current && completedRefinement(run);
+  const refinements = known || (Number.isInteger(current) && current > 0 && current * 2 < 2 ** 31 ? current * 2 : null);
+  const hint = known ? `同一工况曾用积分细分 ${known} 算完，仍需核对时间步收敛性。` : "";
+  return { message: stage + detail + hint, refinements };
+}
+
+function qualityLabel(run) {
+  return config?.time_labels?.[run.quality?.time_status] || "未验证";
+}
+
+function renderQuality(run) {
+  const panel = byId("quality-result");
+  const body = byId("quality-body");
+  const quality = run.quality;
+  panel.hidden = run.status !== "complete" && !quality;
+  if (panel.hidden) return;
+  const key = [run.id, run.status, run.params.refinements, quality?.levels?.length, quality?.time_status, quality?.warning_count].join("/");
+  if (body.dataset.key === key) return;
+  body.dataset.key = key;
+  const risk = quality?.warning_count > 0 || ["sensitive", "insufficient", "failed"].includes(quality?.time_status);
+  panel.classList.toggle("needs-review", risk);
+  const count = quality?.warning_count ? ` · ${quality.warning_count} 项提示` : "";
+  const penetration = quality?.channels?.some(item => item.exceeded) ? " · 穿透超限" : "";
+  const title = quality ? `求解校验 · ${qualityLabel(run)}${penetration}${count}` : "求解校验 · 旧记录未验证";
+  text(panel.querySelector("summary"), title);
+  body.replaceChildren();
+  function add(parent, tag, content, className) {
+    const node = document.createElement(tag);
+    if (content) node.textContent = content;
+    if (className) node.className = className;
+    parent.append(node);
+    return node;
+  }
+  if (!quality || !quality.levels) {
+    add(body, "p", quality ? "正在载入校验明细…" : "没有逐积分步接触记录和自动步长对比。可载入参数重新计算。", "hint");
+    return;
+  }
+  const number = value => Number.isFinite(value) ? String(Number(value.toPrecision(6))) : "—";
+  const pose = item => item.cycle ? `第 ${item.cycle} 轮 F${number(item.frame)}` : "";
+  const spanName = item => ChronoModels.spanName(run.model, item.span);
+  const { params } = run;
+  for (const item of quality.warnings || []) add(body, "p", item, "quality-alert");
+  if (quality.time_status === "sensitive") add(body, "p", "相邻步长仍有超差。当前显示最细档，建议继续检查步长、网格与接触参数。", "quality-alert");
+  if (quality.time_status === "insufficient") add(body, "p", "相邻成功档或有效数据不足，无法确认时间步稳定性。", "quality-alert");
+  if (quality.time_status === "unchecked") add(body, "p", "本次未做步长对比。可在求解校验设置中启用自动复算。", "hint");
+  if (quality.clearance_checked === false) add(body, "p", "未检查几何净空。", "hint");
+  if (run.requested?.elements !== params.elements && run.requested) add(body, "p", `按线径加密，每段 ${run.requested.elements} → ${params.elements} 个梁单元。`);
+  add(body, "h4", "积分步长");
+  for (const level of quality.levels) {
+    const label = `细分 ${level.refinements} · ${number(level.dt_ms)} ms`;
+    const extrema = parent => {
+      for (const row of level.extrema || []) {
+        const values = Object.entries(row.penetration_mm).map(([kind, peak]) => `${kind}穿透峰值 ${number(peak)}`);
+        if (row.structure_mm !== null) values.push(`结构最小净空 ${number(row.structure_mm)}`);
+        if (row.fixture_mm !== null) values.push(`夹具最小净空 ${number(row.fixture_mm)}`);
+        if (values.length) add(parent, "p", `${spanName(row)} · ${values.join("，")} mm`, "hint");
+      }
+    };
+    if (!level.checks) {
+      const state = { complete: "已算完", running: "计算中", failed: "失败", cancelled: "已停止" }[level.status];
+      add(body, "p", `${label} · ${state}${level.error ? ` · ${level.error}` : ""}`, level.error ? "quality-alert" : "");
+      extrema(body);
+      continue;
+    }
+    const details = add(body, "details", "", "disclosure quality-level");
+    const failed = level.checks.filter(item => item.passed === false).length;
+    const unknown = level.checks.filter(item => item.passed === null).length;
+    add(details, "summary", `${label} · ${failed}/${level.checks.length} 项超差${unknown ? `，${unknown} 项缺数据` : ""}`);
+    extrema(details);
+    const rank = item => item.passed === false ? 0 : item.passed === null ? 1 : 2;
+    for (const item of [...level.checks].sort((first, second) => rank(first) - rank(second))) {
+      const entry = add(details, "div", "", "quality-entry");
+      const status = item.passed === null ? "缺数据" : item.passed ? "符合" : "超差";
+      add(entry, "strong", `${status} · ${spanName(item)} · ${item.label}`, item.passed ? "" : "quality-alert");
+      if (item.delta !== null) {
+        const pair = item.coarse === null ? "" : `${number(item.coarse)} → ${number(item.fine)}，`;
+        add(entry, "p", `${pair}差 ${number(item.delta)}，限 ${number(item.limit)} ${item.unit} ${pose(item)}`);
+      }
+      if (item.note) add(entry, "p", item.note, "hint");
+    }
+  }
+  if (!quality.channels) return;
+  add(body, "h4", `逐步接触 · 穿透阈值 ${params.penetration_limit_mm} mm`);
+  if (!quality.channels.length) add(body, "p", "本次未计算接触力。", "hint");
+  for (const item of quality.channels) {
+    const entry = add(body, "div", "", "quality-entry");
+    add(entry, "strong", `${spanName(item)} · ${item.label} · ${item.contact_steps}/${item.steps} 步接触`, item.exceeded ? "quality-alert" : "");
+    for (const [label, peak, unit] of [["最大穿透", item.penetration, "mm"], ["单对力峰值", item.force, "N"]]) {
+      const button = add(entry, "button", `${label} ${number(peak.value)} ${unit}${peak.value ? ` · ${pose(peak)}` : ""}`, "jump-link");
+      button.type = "button";
+      button.title = "查看逐步曲线，定位最近回放姿态";
+      button.disabled = run.status !== "complete";
+      button.onclick = () => ChronoReview.jumpContact(item, unit === "mm" ? "penetration" : "force");
+    }
+  }
+  if (quality.channels.length) add(body, "p", "峰值含初态，检测帧取积分步开始时刻。接触步数仅统计实际积分步。", "hint");
+  add(body, "h4", "梁网格与迭代");
+  for (const item of quality.mesh) {
+    const target = item.target_mm ? `，目标 ≤ ${number(item.target_mm)} mm` : "";
+    add(body, "p", `${spanName(item)} · 节点最大间距初始 ${number(item.initial_mm)} mm，源采样 ${number(item.max_mm)} mm${target}。单步最多迭代 ${item.iterations} 次。`);
+    for (const guide of item.guides) add(body, "p", `${ChronoModels.anchorName(run.model, guide.id)} · 最大导向偏差 ${number(guide.max_error_mm)} mm。`);
+  }
+  add(body, "p", "时间步校验只覆盖所列指标。节点接触可能漏检窄障碍，仍需独立复核网格、净空和材料参数。", "hint");
+}
+
 function renderDetail() {
   const run = selected;
   byId("empty-result").hidden = Boolean(run);
@@ -433,18 +627,26 @@ function renderDetail() {
   if (!run) return;
   text(byId("run-title"), runName(run));
   const params = run.params || {};
+  renderQuality(run);
   let contact = "关闭结构接触";
   if (params.contact) contact = params.contact_mu > 0 ? `结构接触 μ=${params.contact_mu}` : "无摩擦结构接触";
+  if (params.fixture_contact) contact += ` / 夹具接触 μ=${params.fixture_mu}`;
+  if (params.clearance && params.safety_gap_mm > 0) contact += ` / 安全间隙 ${params.safety_gap_mm} mm`;
   const gravity = params.gravity
     ? `重力（${params.gravity_x_m_s2}, ${params.gravity_y_m_s2}, ${params.gravity_z_m_s2}）m/s²`
     : "零重力";
-  text(byId("run-meta"), [run.model?.name, params.mode === "coupled" ? "联合求解" : "独立求解", run.model && materialDescription(run.model), `${params.elements} 单元`, `${params.cycles} 轮至 F${params.until}`, contact, gravity, dateLabel(run.started_at)].filter(Boolean).join(" / "));
+  const refinement = params.refinements && `每子步积分细分 ${params.refinements}`;
+  text(byId("run-meta"), [run.model?.name, params.mode === "coupled" ? "联合求解" : "独立求解", run.model && materialDescription(run.model), `${params.elements} 单元`, refinement, `${params.cycles} 轮至 F${params.until}`, contact, gravity, dateLabel(run.started_at)].filter(Boolean).join(" / "));
   byId("progress-section").hidden = run.status === "complete";
   const progress = Math.max(0, Math.min(1, Number(run.progress) || 0));
   byId("run-progress").value = progress;
   text(byId("progress-text"), `${Math.round(100 * progress)}%`);
   text(byId("progress-stage"), stageName(run));
-  message("run-message", run.status === "complete" ? "" : run.message || "", run.status === "failed");
+  const failure = integrationFailure(run);
+  message("run-message", run.status === "complete" ? "" : failure?.message || run.message || "", run.status === "failed");
+  const refine = byId("refine-run");
+  refine.hidden = !failure?.refinements;
+  if (!refine.hidden) text(refine, `载入并加密至 ${failure.refinements}`);
   renderExports(run);
   const modes = Array.isArray(run.replay_modes) ? run.replay_modes : [];
   byId("replay-section").hidden = !modes.length;
@@ -461,7 +663,6 @@ function renderDetail() {
   cancel.hidden = !activeStatuses.includes(run.status);
   cancel.disabled = busy || !online || run.status === "cancelling";
   byId("retry-run").hidden = !["failed", "cancelled"].includes(run.status) || runs.some(item => item.retry_of === run.id);
-  byId("retry-run").disabled = busy || !online || !hasCurrentSettings();
   text(cancel, run.status === "cancelling" ? "正在取消…" : "取消计算");
   const follow = logs.scrollTop + logs.clientHeight >= logs.scrollHeight - 5;
   const logText = run.logs?.length ? run.logs.join("\n") : run.logs ? "本算例暂无日志。" : "正在读取运行日志…";
@@ -478,7 +679,8 @@ function renderHistory() {
     if (run.model?.id && !names.has(run.model.id)) names.set(run.model.id, run.model.name);
   }
   const modelId = names.has(models.value) ? models.value : "";
-  const key = JSON.stringify([filter, modelId, selected?.id, baseline?.id, deleteDisabled, ...runs.map(run => [run.id, run.status, run.model?.id])]);
+  const key = JSON.stringify([filter, modelId, selected?.id, baseline?.id, deleteDisabled,
+    ...runs.map(run => [run.id, run.status, run.model?.id, run.params.elements, run.params.refinements, run.quality?.time_status, run.quality?.warning_count])]);
   if (key === historyKey) return;
   historyKey = key;
   const counts = new Map();
@@ -507,7 +709,9 @@ function renderHistory() {
     const details = `${identity} · ${dateLabel(run.started_at)} · ${run.id.slice(0, 5)}`;
     const mode = run.params.mode === "coupled" ? "联合求解" : "独立求解";
     const contact = run.params.contact && run.model?.parts?.length !== 0 ? "启用结构接触" : "关闭结构接触";
-    const conditions = `${mode} · ${contact} · ${run.params.cycles} 轮至 F${run.params.until}`;
+    const verification = run.status === "complete" ? ` · ${qualityLabel(run)}${run.quality?.warning_count ? ` · ${run.quality.warning_count} 项提示` : ""}` : "";
+    const conditions = `${mode} · ${contact}${run.params.fixture_contact ? " · 启用夹具接触" : ""} · ${run.params.cycles} 轮至 F${run.params.until}` +
+      ` · ${run.params.elements} 单元 · 细分 ${run.params.refinements}${verification}`;
     picker.add(new Option(`${run.status === "complete" ? "" : states[run.status] + " · "}${details}`, run.id));
     const comparable = run.id !== selected?.id && run.model?.id && ChronoModels.compatible(run.model, selected?.model);
     if (run.status === "complete" && comparable) reference.add(new Option(details, run.id));
@@ -572,6 +776,7 @@ function renderHistory() {
 function selectRun(run) {
   if (selected?.id !== run?.id) {
     message("action-message", "");
+    byId("quality-result").open = false;
     logDetails.open = run?.status === "failed";
     byId("replay-scale").open = false;
     for (const input of Object.values(replayLimits)) {
@@ -582,7 +787,8 @@ function selectRun(run) {
     logDetails.open = true;
   }
   if (run && !run.logs && selected?.id === run.id && selected.status === run.status && selected.logs) {
-    run = { ...run, logs: selected.logs };
+    const sameLevel = selected.params.refinements === run.params.refinements && selected.quality?.time_status === run.quality?.time_status;
+    if (sameLevel) run = { ...run, logs: selected.logs, quality: selected.quality };
   }
   const changed = selected?.id !== run?.id;
   selected = run;
@@ -604,13 +810,13 @@ function storeRun(run) {
 async function refreshSelectedLogs() {
   const run = selected;
   if (!online || !run || readingLogRun?.id === run.id) return;
-  if (run.logs && !(activeStatuses.includes(run.status) && logDetails.open)) return;
+  if (run.logs && !(activeStatuses.includes(run.status) && (logDetails.open || byId("quality-result").open))) return;
   const version = revision;
   readingLogRun = run;
   const isCurrent = () => readingLogRun === run && revision === version && selected?.id === run.id && selected.status === run.status;
   try {
     const detail = await request(`/api/runs/${encodeURIComponent(run.id)}`);
-    if (isCurrent()) selectRun({ ...selected, logs: detail.logs });
+    if (isCurrent() && detail.status === selected.status) selectRun({ ...selected, logs: detail.logs, quality: detail.quality });
   } catch (error) {
     if (isCurrent() && !selected.logs) text(logs, `无法读取运行日志。${error.message}`);
   } finally {
@@ -733,9 +939,14 @@ logDetails.addEventListener("toggle", () => {
 });
 
 byId("edit-run").addEventListener("click", () => ChronoModels.loadRun(selected));
+byId("refine-run").addEventListener("click", () => {
+  const refinements = integrationFailure(selected)?.refinements;
+  if (refinements) void ChronoModels.loadRun(selected, refinements);
+});
 
 function setActionRun(id) {
   actionRunId = id;
+  updateStart();
   renderDetail();
   renderHistory();
 }
@@ -865,7 +1076,8 @@ async function checkModel() {
       const peak = info.distances[span.id];
       return `${ChronoModels.spanName(info.model, span.id)} 最大夹口直距 ${peak.mm.toFixed(2)} mm（F${peak.frame}）${peak.mm > settings.lengths[span.id] ? "，超过自由长度" : ""}`;
     });
-    message("model-note", [`运动与网格一致。模型 F${info.first}–${info.last}，${rateFormat.format(info.rate)} Hz 积分`,
+    const mesh = info.planned_elements ? `，预计每段 ${info.planned_elements} 个梁单元` : "";
+    message("model-note", [`运动与网格一致。模型 F${info.first}–${info.last}，起始积分频率 ${rateFormat.format(info.rate)} Hz${mesh}`,
       `${info.parts} 个结构件，${info.fixtures} 个夹具`, `本次统计 F${info.first}–${info.checked_until}`, ...spans].join("\n"));
   } catch (error) {
     if (revisionAtStart === modelRevision) message("model-note", error.message, true);

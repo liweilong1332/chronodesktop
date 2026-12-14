@@ -12,7 +12,7 @@ import struct
 from zipfile import BadZipFile
 
 from chrono_analysis import clearance_samples
-from chrono_topology import flexible, path_slice, result_model
+from chrono_topology import flexible, path_slice, result_model, safety_gap_mm
 from view_chrono_vsg import np
 
 
@@ -34,16 +34,15 @@ class Packet:
         return b''.join((struct.pack('<I', len(header)), header, self.stream.getbuffer()))
 
 
-def _clearance(folder, name, timeline, times):
-    path = folder / 'clearance' / f'{name}.csv'
-    poses = [dict(cycle=cycle, frame=frame, time_s=float(time))
-             for (cycle, frame), time in zip(timeline, times, strict=True)]
-    samples = clearance_samples(path, poses)
+def _clearance(path, poses, kind, threshold):
+    samples = clearance_samples(path, poses, kind, threshold)
     if not samples:
         return None
-    return [dict(gap=sample['value'], part=sample['part'], hit=sample['interference'],
-                 point=[value / 1000 for value in sample['point_mm']] if sample['point_mm'] else None)
-            for sample in samples]
+    return [dict(gap=sample['value'], part=sample['part'] or sample['parts'], hit=sample['interference'],
+                 warning=sample['warning'], crossing=sample['crossing'],
+                 point=[value / 1000 for value in sample['point_mm']] if sample['point_mm'] else None,
+                 surfacePoint=[value / 1000 for value in sample['surface_point_mm']] if sample['surface_point_mm'] else None)
+            if sample else None for sample in samples]
 
 
 def _line(packet, curves, diameter, count):
@@ -53,7 +52,7 @@ def _line(packet, curves, diameter, count):
     return {'points': packet.array(curves), 'count': curves.shape[1], 'radius': diameter / 2}
 
 
-def _load_span(packet, folder, name, timeline, peaks):
+def _load_span(packet, folder, name, timeline, peaks, threshold):
     with np.load(folder / f'{name}.npz', allow_pickle=False) as archive:
         cycles, frames = archive['cycle'], archive['frames']
         if (archive['span'].item() != name or cycles.ndim != 1 or not len(cycles) or frames.shape != cycles.shape
@@ -66,10 +65,14 @@ def _load_span(packet, folder, name, timeline, peaks):
         if timeline != poses or len(set(poses)) != len(poses):
             raise ValueError('活动段的回放轮次或帧号不匹配。')
         span = _line(packet, archive['centerline'], float(archive['diameter_m'].item()), len(timeline))
-        try:
-            span['clearance'] = _clearance(folder, name, timeline, archive['times_s'])
-        except (OSError, ValueError, TypeError, KeyError, OverflowError):
-            span['warning'] = f'{name} 未能匹配净空记录'
+        path = folder / 'clearance' / f'{name}.csv'
+        saved = [dict(cycle=cycle, frame=frame, time_s=float(time))
+                 for (cycle, frame), time in zip(timeline, archive['times_s'], strict=True)]
+        for kind, key, label in (('structure', 'clearance', '结构'), ('fixture', 'fixture_clearance', '夹具')):
+            try:
+                span[key] = _clearance(path, saved, kind, threshold)
+            except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                span['warning'] = span.get('warning', '') + f'{name} 未能匹配{label}净空记录。'
         if 'section_wrenches' not in archive:
             return span
         loads = archive['section_wrenches']
@@ -143,7 +146,8 @@ def viewer_data(folder: Path) -> bytes:
     timeline, peaks = [], {'fx': 0., 'mz': 0.}
     try:
         model = result_model(folder)
-        spans = {item['id']: _load_span(packet, folder, item['id'], timeline, peaks) for item in flexible(model)}
+        threshold = safety_gap_mm(folder)
+        spans = {item['id']: _load_span(packet, folder, item['id'], timeline, peaks, threshold) for item in flexible(model)}
         parts, anchors = _load_assembly(packet, folder / 'inputs', timeline, model, spans)
         return packet.finish(dict(version=1, timeline=timeline, parts=parts, spans=spans, model=model,
                                   anchors=anchors, peaks=peaks))

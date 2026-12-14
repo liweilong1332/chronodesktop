@@ -16,7 +16,7 @@ this program. If not, see <https://www.gnu.org/licenses/>.
 bl_info = {
     'name': 'Chrono 线缆工作台',
     'author': 'Chrono Cable Workbench',
-    'version': (2, 0, 0),
+    'version': (2, 1, 0),
     'blender': (5, 3, 0),
     'location': '3D 视图 > 侧栏 > Chrono',
     'description': '绑定多条中心线、夹点与碰撞网格，导出 Chrono 运动输入',
@@ -97,9 +97,12 @@ class CHRONO_PG_surface(bpy.types.PropertyGroup):
     uid: StringProperty()
     obj: PointerProperty(name='网格', type=bpy.types.Object, update=tag_binding, poll=lambda self, obj: obj.type == 'MESH')
     kind: EnumProperty(name='用途', items=[('part', '碰撞结构', '参与结构接触和净空检查'),
-                                           ('fixture', '夹具', '单独检查夹具净空')])
-    owner: PointerProperty(name='所属夹点', type=bpy.types.Object, description='选择已绑定的夹点物体，留空则不排除安装区')
-    exclusion_mm: FloatProperty(name='安装排除 mm', min=0., default=14.)
+                                           ('fixture', '夹具', '单独检查夹具净空，可在网页开启夹具接触')])
+    owner: PointerProperty(name='所属夹点', type=bpy.types.Object, description='仅关联安装排除区，不改变父级或夹点约束',
+                           poll=lambda self, obj: any(point.obj == obj for cable in self.id_data.chrono_model.cables
+                                                      for point in cable.anchors))
+    exclusion_mm: FloatProperty(name='安装排除 mm', min=0., default=14., precision=3,
+                                description='从所属夹点沿活动段量取，段内导向前后各排除此长度，0 表示保留全部检查')
 
 
 class CHRONO_PG_model(bpy.types.PropertyGroup):
@@ -109,6 +112,8 @@ class CHRONO_PG_model(bpy.types.PropertyGroup):
     active_cable: IntProperty(default=0, min=0)
     surfaces: CollectionProperty(type=CHRONO_PG_surface)
     active_surface: IntProperty(default=0, min=0)
+    show_exclusion: BoolProperty(name='预览安装排除', options={'SKIP_SAVE'},
+                                 description='首帧用青色标出当前夹具在活动段上的排除范围')
     reference_frame: IntProperty(name='循环起点', default=1, description='多轮运行时从此帧之后继续播放')
     subframes: IntProperty(name='每帧子步', default=2, min=1, soft_max=16)
     tolerance_mm: FloatProperty(name='夹点对齐容差 mm', default=.1, min=.0001, precision=4)
@@ -639,6 +644,116 @@ def current_cable(model):
     return selected(model.cables, model.active_cable)
 
 
+def match_fixtures(context, objects):
+    scene = context.scene
+    model = scene.chrono_model
+    points = {point.obj: point for cable in model.cables for point in cable.anchors
+              if point.obj and point.obj.name in scene.objects}
+    matches = {}
+    if not points or not objects:
+        return matches
+    saved = scene.frame_current, scene.frame_subframe
+    try:
+        scene.frame_set(scene.frame_start)
+        graph = context.evaluated_depsgraph_get()
+        anchors = list(points)
+        positions = np.array([obj.evaluated_get(graph).matrix_world.translation[:] for obj in anchors])
+        margin = min(model.tolerance_mm, .1) / (1000 * scene.unit_settings.scale_length)
+        for obj in objects:
+            owner = obj.parent
+            while owner and owner not in points:
+                owner = owner.parent
+            if owner is None:
+                mesh = obj.evaluated_get(graph)
+                bounds = np.array(mesh.bound_box)
+                matrix = np.array(mesh.matrix_world)
+                scale = np.linalg.norm(matrix[:3, :3], axis=0)
+                if not np.any(np.ptp(bounds, axis=0)) or np.any(scale == 0):
+                    continue
+                try:
+                    local = (positions - matrix[:3, 3]) @ np.linalg.inv(matrix[:3, :3]).T
+                except np.linalg.LinAlgError:
+                    continue
+                inside = (local >= bounds.min(axis=0) - margin/scale) & (local <= bounds.max(axis=0) + margin/scale)
+                candidates = np.flatnonzero(inside.all(axis=1))
+                if len(candidates) != 1:
+                    continue
+                owner = anchors[candidates[0]]
+            point = points[owner]
+            if point.role == 'guide' or point.constraint != 'free':
+                matches[obj] = owner
+    finally:
+        scene.frame_set(saved[0], subframe=saved[1])
+    return matches
+
+
+def exclusion_preview(context, fixture):
+    scene = context.scene
+    model = scene.chrono_model
+    if scene.frame_current != scene.frame_start or scene.frame_subframe:
+        return [], f'请回到首帧 F{scene.frame_start} 查看排除范围。'
+    cable = next((line for line in model.cables if any(point.obj == fixture.owner for point in line.anchors)), None)
+    if not cable or not cable.obj or any(not point.obj for point in cable.anchors):
+        return [], '请先检查中心线和夹点绑定。'
+    metres = scene.unit_settings.scale_length
+    try:
+        route = Route(cable, context.evaluated_depsgraph_get(), metres, 0, model.tolerance_mm / 1000)
+    except (ValueError, RuntimeError) as error:
+        return [], str(error)
+    anchor = next(record for point, record in zip(route.items, route.anchors) if point.obj == fixture.owner)
+    if anchor['constraint'] == 'free' or fixture.exclusion_mm <= 0:
+        return [], '自由端或排除长度为 0 时不排除安装区。'
+    vertices = {item['id']: item['vertex'] for item in route.anchors}
+    arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(route.path, axis=0), axis=1))]
+    center = arc[anchor['vertex']]
+    width = fixture.exclusion_mm / 1000
+    sections = []
+    covered = False
+    for span in route.spans:
+        if span['type'] != 'flexible' or anchor['id'] not in (span['from'], span['to'], *span['guides']):
+            continue
+        start, end = arc[vertices[span['from']]], arc[vertices[span['to']]]
+        left, right = max(start, center-width), min(end, center+width)
+        covered |= left == start and right == end
+        cuts = np.r_[left, arc[(arc > left) & (arc < right)], right]
+        sections.append(np.column_stack([np.interp(cuts, arc, axis) for axis in route.path.T]) / metres)
+    if not sections:
+        return [], '此夹点不属于活动段，无安装排除区。'
+    return sections, '排除范围覆盖整个活动段，请核对长度。' if covered else '青色线为首帧活动段的安装排除范围。'
+
+
+def draw_exclusion():
+    context = bpy.context
+    model = context.scene.chrono_model
+    if not model.show_exclusion or context.mode != 'OBJECT' or not context.space_data.overlay.show_overlays:
+        return
+    fixture = selected(model.surfaces, model.active_surface)
+    if not fixture or fixture.kind != 'fixture' or not fixture.owner:
+        return
+    sections, _hint = exclusion_preview(context, fixture)
+    if not sections:
+        return
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+
+    lines = np.vstack([np.stack((path[:-1], path[1:]), axis=1).reshape(-1, 3) for path in sections], dtype=np.float32)
+    shader = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    batch = batch_for_shader(shader, 'LINES', {'pos': lines})
+    depth, blend = gpu.state.depth_test_get(), gpu.state.blend_get()
+    try:
+        gpu.state.depth_test_set('NONE')
+        gpu.state.blend_set('ALPHA')
+        shader.bind()
+        shader.uniform_float('viewportSize', gpu.state.viewport_get()[2:])
+        for width, color in ((8., (.02, .07, .10, 1.)), (5., (0., .95, 1., 1.))):
+            shader.uniform_float('lineWidth', width)
+            shader.uniform_float('color', color)
+            batch.draw(shader)
+    finally:
+        gpu.state.depth_test_set(depth)
+        gpu.state.blend_set(blend)
+
+
 def repair_ids(scene):
     model = scene.chrono_model
     if not model.uid or any(other != scene and other.chrono_model.uid == model.uid for other in bpy.data.scenes):
@@ -765,6 +880,9 @@ class CHRONO_OT_edit(bpy.types.Operator):
         if action == 'repair':
             repair_ids(scene)
             return '已为重复副本分配独立 ID，请重新检查模型。'
+        if action == 'first_frame':
+            scene.frame_set(scene.frame_start)
+            return ''
         if action in ('delete_cable', 'delete_anchor', 'delete_surface'):
             target, collection, index_name = {
                 'delete_cable': (model, 'cables', 'active_cable'),
@@ -797,11 +915,21 @@ class CHRONO_OT_edit(bpy.types.Operator):
             objects = [value for value in context.selected_objects if value.type == 'MESH' and value not in used]
             if not objects:
                 raise ValueError('请在场景中选择尚未绑定的网格物体。')
+            matches = match_fixtures(context, objects) if action == 'fixture' else {}
             for surface in sorted(objects, key=lambda value: value.name):
                 item = add_surface(model, surface, action)
-                if action == 'fixture' and surface.parent and any(surface.parent == point.obj for line in model.cables for point in line.anchors):
-                    item.owner = surface.parent
+                if surface in matches:
+                    item.owner = matches[surface]
+            if action == 'fixture':
+                return f'已添加 {len(objects)} 个夹具，自动关联 {len(matches)} 个。请核对所属夹点与安装排除。'
             return f'已绑定 {len(objects)} 个网格。'
+        if action == 'match_fixtures':
+            pending = [item for item in model.surfaces if item.kind == 'fixture' and item.obj and not item.owner]
+            matches = match_fixtures(context, [item.obj for item in pending])
+            for item in pending:
+                if item.obj in matches:
+                    item.owner = matches[item.obj]
+            return f'已补全 {len(matches)} 个夹具，{len(pending)-len(matches)} 个未关联。请核对所属夹点与安装排除。'
         if not cable:
             raise ValueError('请先选择一条线缆。')
         if action == 'bind':
@@ -1110,7 +1238,10 @@ class CHRONO_UL_bindings(bpy.types.UIList):
             layout.label(text='段内导向' if item.role == 'guide' else dict((key, name) for key, name, _ in CONSTRAINTS)[item.constraint])
         else:
             layout.label(text=item.obj.name, icon='MESH_DATA', translate=False)
-            layout.label(text='结构' if item.kind == 'part' else '夹具')
+            if item.kind == 'fixture':
+                layout.label(text=item.owner.name if item.owner else '未关联', icon='LINKED' if item.owner else 'UNLINKED', translate=False)
+            else:
+                layout.label(text='结构')
 
 
 def button(layout, action, text, icon='ADD', hint=''):
@@ -1224,6 +1355,9 @@ class CHRONO_PT_workbench(bpy.types.Panel):
             if model.surfaces:
                 button(row, 'delete_surface', '', 'REMOVE', '移除所选绑定，保留网格物体')
                 list_rows(body, model, 'surfaces', 'active_surface')
+                if any(item.kind == 'fixture' and item.obj and not item.owner for item in model.surfaces):
+                    button(body, 'match_fixtures', '补全未关联夹具', 'LINKED',
+                           '对所有未关联夹具，优先查找父级中的夹点，再尝试首帧包围盒中的唯一夹点。保留已有绑定')
                 entry = selected(model.surfaces, model.active_surface)
                 if entry:
                     body.prop(entry, 'obj')
@@ -1232,8 +1366,18 @@ class CHRONO_PT_workbench(bpy.types.Panel):
                         body.prop(entry, 'owner')
                         if entry.owner:
                             body.prop(entry, 'exclusion_mm')
+                            body.prop(model, 'show_exclusion')
+                            if model.show_exclusion:
+                                sections, hint = exclusion_preview(context, entry)
+                                if scene.frame_current != scene.frame_start or scene.frame_subframe:
+                                    button(body, 'first_frame', f'转到首帧 F{scene.frame_start}', 'REW')
+                                elif sections and not context.space_data.overlay.show_overlays:
+                                    hint = '请打开视图叠加层以显示安装排除。'
+                                body.label_multiline(text=hint, icon='INFO', translate=False)
+                        else:
+                            body.label_multiline(text='未关联夹点，保留全部检查。可手动选择已绑定的夹点。')
             else:
-                body.label_multiline(text='可在场景中多选网格后添加。夹具单独检查净空。')
+                body.label_multiline(text='多选网格后添加。夹具自动匹配所属夹点，请核对安装排除。')
         body = subpanel(layout, 'output', '5   检查与导出')
         if body:
             body.prop(model, 'tolerance_mm')
@@ -1245,16 +1389,24 @@ class CHRONO_PT_workbench(bpy.types.Panel):
 
 CLASSES = (CHRONO_PG_anchor, CHRONO_PG_cable, CHRONO_PG_surface, CHRONO_PG_model, CHRONO_OT_edit,
            CHRONO_OT_example, CHRONO_OT_package, CHRONO_OT_import_run, CHRONO_UL_bindings, CHRONO_PT_workbench)
+EXCLUSION_HANDLER = None
 
 
 def register():
+    global EXCLUSION_HANDLER
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Object.chrono_binding_id = StringProperty()
     bpy.types.Scene.chrono_model = PointerProperty(type=CHRONO_PG_model)
+    if not bpy.app.background:
+        EXCLUSION_HANDLER = bpy.types.SpaceView3D.draw_handler_add(draw_exclusion, (), 'WINDOW', 'POST_VIEW')
 
 
 def unregister():
+    global EXCLUSION_HANDLER
+    if EXCLUSION_HANDLER is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(EXCLUSION_HANDLER, 'WINDOW')
+        EXCLUSION_HANDLER = None
     del bpy.types.Scene.chrono_model
     del bpy.types.Object.chrono_binding_id
     for cls in reversed(CLASSES):
